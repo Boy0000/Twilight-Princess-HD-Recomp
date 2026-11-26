@@ -70,6 +70,11 @@ const std::vector<Mod> kCatalogue = {
      "camera.", {}},
     {"moon-jump", "Moon jump", "Link rises into the air while the left stick is held in (L3).", {}},
     {"fast-moves", "Faster rolls and climbing", "Link rolls, and climbs ladders and vine walls, half again as fast.", {}},
+    {"classic-move", "Classic analog movement",
+     "Link (and the wolf) moves at the speed the left stick asks for at once, instead of walking first and speeding up "
+     "into a run. In proportion: half tilt is half speed; as in the game: the speed goes with the tilt squared (half "
+     "tilt, a quarter of the speed).",
+     {{"tilt", "Part tilt", {"In proportion", "As in the game"}}}},
     {"great-spin", "Great spin", "Link's spin attack is always the great spin, at any health and before it is learned.", {}},
     {"one-tear", "One Tear of Light", "The first Tear of Light the wolf picks up in an area fills the whole Vessel of Light.", {}},
     {"boss-rush", "Boss rush",
@@ -428,6 +433,29 @@ extern "C" void hook_0204D094(Cpu* c) {
     const uint32_t link = c->r[3];
     f_0204D094_orig(c);
     if (mods::builtin::on("fast-moves") && c->r[3]) stf32(link + 0x3458, ldf32(link + 0x3458) * mods::builtin::kFaster);
+}
+
+// Classic analog movement: daAlink_c::setNormalSpeedF (02031DC4: r3 Link, f1 the step's speed-up) adds f1 to
+// mNormalSpeed (+0x3458) up to mMaxSpeed (+0x598) times mStickValue (+0x3468) squared, 1.9 a step for Link (to 23) and
+// 3 for the wolf (to 25). Only its calls from the normal movement change, told apart by the return address:
+// setSpeedAndAngleNormal (02040F74) and the wolf's setSpeedAndAngleWolf (02032E38, 02032E90), while Link stands or
+// moves (mProcID +0x305C: the waits 1-3 and PROC_MOVE 4; the wolf's 0xEE, 0xEF, 0xF1 and PROC_WOLF_MOVE 0xF2), not in
+// an event. There a speed-up reaches the top speed at once, and the stick value is its square root during the call
+// for a top speed in proportion to the tilt. The tuning values themselves are literals shared with unrelated code
+extern "C" void f_02031DC4_orig(Cpu* c);
+extern "C" void hook_02031DC4(Cpu* c) {
+    using namespace mods::builtin;
+    const uint32_t link = c->r[3], ret = c->lr;
+    const int proc = ld16(link + 0x305C);
+    const bool human = ret == 0x02040F74 && proc >= 1 && proc <= 4;
+    const bool wolf = (ret == 0x02032E38 || ret == 0x02032E90) && (proc == 0xEE || proc == 0xEF || proc == 0xF1 || proc == 0xF2);
+    if (!on("classic-move") || !(human || wolf) || ld8(kEvent + 0xE5)) return f_02031DC4_orig(c);
+    if (c->f[1].ps0 > 0) c->f[1].ps0 = 1e4;
+    const uint32_t stick = ld32(link + 0x3468);
+    const bool linear = choice("classic-move", "tilt") == 0;
+    if (linear) stf32(link + 0x3468, std::sqrt(std::max(0.0, ldf32(link + 0x3468))));
+    f_02031DC4_orig(c);
+    if (linear) st32(link + 0x3468, stick);
 }
 
 // Great spin: daAlink_c::checkCutLargeTurnState (0203ABD0, asked by the spin's start and the camera) holds the great

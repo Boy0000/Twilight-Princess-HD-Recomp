@@ -64,6 +64,11 @@ switches them off. They take effect on the next logic step, with no restart (`ru
 - Moon jump: Link rises while the left stick is held in (L3).
 - Faster rolls and climbing: Link rolls, and climbs ladders and vine walls, half again as fast (a roll covers the same
   ground).
+- Classic analog movement: Link and the wolf move at the speed the left stick asks for at once, with no walk before
+  the run (letting go slows down as in the game). In proportion: half tilt is half speed; As in the game: the game's
+  speed for a tilt (its square, so half tilt is a quarter). Only standing and plain moving (sword drawn or not):
+  Z-targeting, turns, swimming, Epona, the wolf's A dash and cutscenes keep the game's speed-up. From a stand, a tilt
+  under 0.3 still only turns Link, as in the game.
 - Great spin: the spin attack is always the great spin, at any health and before it is learned.
 - One Tear of Light: the first Tear of Light picked up in a twilit area fills the whole Vessel of Light.
 - Boss rush: every dungeon boss in story order. Start the boss rush (under its name) warps to Diababa; leaving a
