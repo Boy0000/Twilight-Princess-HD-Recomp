@@ -1,8 +1,8 @@
-// Frame interpolation (interp.h): 60, 120 or 240 fps from TP HD's 30 logic steps per second.
+// Frame interpolation (interp.h): 60, 90, 120 or 240 fps from TP HD's 30 logic steps per second.
 //
 // main01's loop (02AF0EDC) runs one game step per pass: pad read, frame begin, fapGm_Execute (the painter,
 // then the process handlers: delete, priority, create, execute, draw), audio and the HD systems, present.
-// With interpolation on, each logic pass is followed by N hold passes (1 at 60 fps, 3 at 120, 7 at 240): only
+// With interpolation on, each logic pass is followed by N hold passes (1 at 60 fps, 2 at 90, 3 at 120, 7 at 240): only
 // frame begin, the painter, the draw handler and present run (the hooks below skip the rest), so each step is
 // presented N+1 times. The painter draws the lists the previous pass built:
 //   logic pass:     the game steps from S to S+1; draws blended at t = 1/(N+1)
@@ -34,7 +34,7 @@
 
 namespace interp {
 
-static int valid_fps(int f) { return f >= 240 ? 240 : f >= 120 ? 120 : 60; }
+static int valid_fps(int f) { return f >= 240 ? 240 : f >= 120 ? 120 : f >= 90 ? 90 : 60; }
 static const int g_env_fps = getenv("TPHD_INTERP_FPS") ? valid_fps(atoi(getenv("TPHD_INTERP_FPS"))) : 0;
 static std::atomic<bool> g_on{getenv("TPHD_INTERP") ? atoi(getenv("TPHD_INTERP")) == 1 : g_env_fps != 0};
 static std::atomic<int> g_fps{g_env_fps ? g_env_fps : 60};
@@ -62,9 +62,9 @@ int output_fps() {
 }
 int frames_per_step() { return output_fps() / 30; }
 const char* mode_name() {
-    static const char* const names[] = {"30 fps", "60 fps", "120 fps", "240 fps"};
+    static const char* const names[] = {"30 fps", "60 fps", "90 fps", "120 fps", "240 fps"};
     const int out = output_fps();
-    return names[out == 240 ? 3 : out == 120 ? 2 : out == 60 ? 1 : 0];
+    return names[out == 240 ? 4 : out == 120 ? 3 : out == 90 ? 2 : out == 60 ? 1 : 0];
 }
 bool paced_interpolation() { return false; }
 void set_paced_interpolation(bool) {}
@@ -83,9 +83,9 @@ void set_display_hz(int hz) {
 void set_present_vsync(bool) {}
 
 // gx2_core.cpp's virtual vsync: N+1 presents per step. At 60 fps the game's interval (2 vsyncs) is halved; at
-// 120/240 fps the virtual vsync also ticks 2/4 times per vsync.
+// 90/120/240 fps the virtual vsync also ticks 1.5/2/4 times per vsync (12 ticks per vsync).
 uint32_t effective_swap_interval(uint32_t game) { return g_on ? (game > 1 ? game / 2 : 1) : game; }
-int vsync_rate() { return g_on ? frames_per_step() / 2 : 1; }
+uint32_t vsync_granule_ticks() { return g_on ? uint32_t(24 / std::max(2, frames_per_step())) : 12; }
 
 // logic steps so far (test scenarios and profiles run on game time): one per logic pass's swap
 static std::atomic<uint64_t> g_steps{0};
