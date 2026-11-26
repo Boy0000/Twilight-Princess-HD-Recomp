@@ -803,15 +803,15 @@ void tab_graphics() {
     // 60 fps (generated, framegen.h): Vulkan only; one choice with the others (picking another clears it)
     const bool genShown = framegen::available(), gen = genShown && m == 0 && framegen::chosen(), genFixed = framegen::env_override();
     if (radio("30 fps (original)", m == 0 && !gen && tn <= 1)) post_changed([] { logic30(); interp::set_mode(0); framegen::set_chosen(false); });
-    for (int r : {60, 120, 240}) {
+    for (int r : {60, 90, 120, 240}) {
         ImGui::SameLine();
         char label[16];
         snprintf(label, sizeof label, "%d fps", r);
         if (radio(label, m == 1 && f == r && tn <= 1))
             post_changed([r] { logic30(); framegen::set_chosen(false); interp::set_fps(r); interp::set_mode(1); });
     }
-    help("60, 120 and 240 fps: frame interpolation. The game logic keeps its 30 steps a second, and the\n"
-         "frames in between are drawn blended (1 in-between frame per step at 60 fps, 3 at 120 fps,\n"
+    help("60, 90, 120 and 240 fps: frame interpolation. The game logic keeps its 30 steps a second, and the\n"
+         "frames in between are drawn blended (1 in-between frame per step at 60 fps, 2 at 90 fps, 3 at 120 fps,\n"
          "7 at 240 fps). The display shows at most its refresh rate: higher choices draw that many.");
     if (genShown) {
         if (radio("60 fps (generated, experimental)", gen && tn <= 1, !genFixed))

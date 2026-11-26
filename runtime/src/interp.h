@@ -11,9 +11,9 @@ void set_mode(int m);
 int fps();                  // frame interpolation's chosen frame rate: 60, 120 or 240
 void set_fps(int f);
 void toggle_fps(int f);     // frame interpolation at f on, or off if it is on at f (menus, the 6 key)
-const char* mode_name();    // "30 fps", "60 fps", "120 fps", "240 fps": the rate drawn (capped to the display)
+const char* mode_name();    // "30 fps", "60 fps", "90 fps", "120 fps", "240 fps": the rate drawn (capped to the display)
 int output_fps();           // the rate frame interpolation draws: fps() capped to the display
-int frames_per_step();      // frames drawn per 30 Hz logic step: 1, 2, 4 or 8
+int frames_per_step();      // frames drawn per 30 Hz logic step: 1, 2, 3, 4 or 8
 
 // "Keep game speed": in-between frames that do not fit are skipped instead of slowing the game down;
 // one setting for 60 fps and one for 120/240 fps
@@ -41,7 +41,7 @@ void load_paced_interpolation_at(int fps, bool on);  // the saved setting (hosts
 uint64_t logic_steps();       // 30 Hz logic steps so far
 uint64_t executed_steps();    // logic passes run (the performance overlay's logic steps a second)
 uint32_t effective_swap_interval(uint32_t game);
-uint32_t vsync_granule_ticks();  // ticks (quarter 59.94 Hz vsyncs) per drawn frame
+uint32_t vsync_granule_ticks();  // ticks (twelfths of a 59.94 Hz vsync) per drawn frame
 uint64_t step_ticks(uint32_t game);
 bool paced_step_schedule();   // always false: TP HD's frame interpolation has no "Keep game speed" schedule
 void step_done();             // GX2SwapScanBuffers, game thread

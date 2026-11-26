@@ -300,7 +300,7 @@ Display, Save States) has most of the same options.
 keeps its 30 steps a second, and 1, 3 or 7 frames in between are drawn with the camera, every 3D
 model, the particles and the 2D (the HUD's and menus' movements and fades) blended. The rate is capped to the
 display's refresh rate, which the Graphics tab shows. `TPHD_INTERP=1` and
-`TPHD_INTERP_FPS=60|120|240` set it for one start.
+`TPHD_INTERP_FPS=60|90|120|240` set it for one start.
 
 **Aspect ratio.** 16:9 (original), match the window, 16:10, 21:9 or 32:9, through the game's own wide
 screen layout: wider screens show more to the sides, text keeps its shape and the HUD keeps its 16:9
