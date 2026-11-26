@@ -115,9 +115,11 @@ static uint64_t content_hash(const uint8_t* p, size_t n) {
     return XXH3_64bits(p, n);
 }
 uint64_t next_write_seq() { static uint64_t seq=0; return ++seq; }
+// internal resolution factors below 1 (0.5x: 960x540 for TP HD's 1920x1080) are sized like dynamic resolution's levels
+constexpr float kMinResScale = 0.25f, kMaxResScale = 4.0f;
 static float parse_scale(const char* e) {
     float f = e ? (float)atof(e) : 1.0f;
-    return std::clamp(f > 0 ? f : 1.0f, 1.0f, 4.0f);
+    return std::clamp(f > 0 ? f : 1.0f, kMinResScale, kMaxResScale);
 }
 static std::atomic<float> g_res_requested{parse_scale(getenv("TPHD_RES_SCALE"))};
 static float g_res_frame = g_res_requested.load();  // render thread: the factor for this frame
@@ -146,7 +148,7 @@ static void latch_dynamic_resolution() {
 float res_scale() { return g_res_frame; }
 float requested_res_scale() { return g_res_requested.load(std::memory_order_relaxed); }
 void set_res_scale(float f) {
-    g_res_requested = std::clamp(std::isfinite(f) ? f : 1.0f, 1.0f, 4.0f);
+    g_res_requested = std::clamp(std::isfinite(f) ? f : 1.0f, kMinResScale, kMaxResScale);
     LOG("[gfx] internal resolution %gx", g_res_requested.load());
 }
 void latch_res_scale() {
