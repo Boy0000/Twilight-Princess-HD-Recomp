@@ -1,3 +1,4 @@
+#include "crash_memory.h"
 // Guest memory, RPX loading, function dispatch, logging and HLE registry.
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -24,6 +25,8 @@
 
 #include "recomp_table.h"
 #include "runtime.h"
+#include "rpx_relocs.h"
+#include "native_text_startup_seal.h"
 
 bool g_trace_hle = false;
 namespace config {
@@ -37,6 +40,12 @@ static std::mutex g_log_mutex;
 static constexpr int kLogRing = 200, kLogLine = 240;
 static char g_log_ring[kLogRing][kLogLine];
 static std::atomic<uint32_t> g_log_next{0};
+// the log file (main.cpp, captures/tphd.log): every line in full, under the log lock
+static void (*g_log_sink)(const char*, size_t) = nullptr;
+void log_set_sink(void (*sink)(const char*, size_t)) {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    g_log_sink = sink;
+}
 
 void log_msg(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -48,6 +57,14 @@ void log_msg(const char* fmt, ...) {
     vsnprintf(line, kLogLine, fmt, ap2);
     va_end(ap2);
     g_log_next++;
+    if (g_log_sink) {
+        char full[4096];
+        va_list ap3;
+        va_copy(ap3, ap);
+        int n = vsnprintf(full, sizeof full, fmt, ap3);
+        va_end(ap3);
+        if (n > 0) g_log_sink(full, std::min((size_t)n, sizeof full - 1));
+    }
 #ifdef __ANDROID__
     __android_log_vprint(ANDROID_LOG_INFO, "tphd", fmt, ap);  // adb logcat -s tphd
     va_end(ap);
@@ -69,19 +86,13 @@ void log_ring_write(int fd, void (*out)(int, const char*, size_t)) {
 }
 
 void fatal(const char* fmt, ...) {
-    {
-        std::lock_guard<std::mutex> lk(g_log_mutex);
-        va_list ap;
-        va_start(ap, fmt);
-#ifdef __ANDROID__
-        __android_log_vprint(ANDROID_LOG_FATAL, "tphd", fmt, ap);
-#else
-        fprintf(stderr, "FATAL: ");
-        vfprintf(stderr, fmt, ap);
-        fputc('\n', stderr);
-#endif
-        va_end(ap);
-    }
+    char message[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof message, fmt, ap);
+    va_end(ap);
+    exception_report::record(message);
+    LOG("FATAL: %s", message); // file and crash ring, not just stderr
     abort();
 }
 
@@ -182,23 +193,46 @@ bool load_rpx(const std::string& path, LoadedModule& out) {
     uint16_t shentsize = be16(&d[0x2E]), shnum = be16(&d[0x30]);
     out.entry = be32(&d[0x18]);
     out.data_end = 0;
+    std::vector<rpx_relocs::Section> sections(shnum);
+    std::vector<uint32_t> sizes(shnum);
     for (int i = 0; i < shnum; i++) {
         const uint8_t* sh = &d[shoff + i * shentsize];
-        uint32_t type = be32(sh + 4), flags = be32(sh + 8), addr = be32(sh + 12), off = be32(sh + 16), size = be32(sh + 20);
-        std::vector<uint8_t> data;
-        if (type != 8 && size) {
-            if (flags & 0x08000000) {
+        rpx_relocs::Section& s = sections[i];
+        s.type = be32(sh + 4); s.flags = be32(sh + 8); s.addr = be32(sh + 12);
+        uint32_t off = be32(sh + 16), size = be32(sh + 20);
+        s.link = be32(sh + 24); s.info = be32(sh + 28);
+        sizes[i] = size;
+        if (s.type != 8 && size) {
+            if (s.flags & 0x08000000) {
                 uLongf dlen = be32(&d[off]);
-                data.resize(dlen);
-                if (uncompress(data.data(), &dlen, &d[off + 4], size - 4) != Z_OK) fatal("zlib error in section %d", i);
+                s.data.resize(dlen);
+                if (uncompress(s.data.data(), &dlen, &d[off + 4], size - 4) != Z_OK) fatal("zlib error in section %d", i);
             } else {
-                data.assign(d.begin() + off, d.begin() + off + size);
+                s.data.assign(d.begin() + off, d.begin() + off + size);
             }
         }
+    }
+    // what the system loader writes: relocations to the module's own symbols (issue #383, rpx_relocs.h)
+    long relocated = rpx_relocs::apply(sections);
+    if (relocated < 0) fatal("%s has a relocation outside its section", path.c_str());
+    out.relocated = (uint32_t)relocated;
+    std::vector<crash_memory::Section> diagnostic_sections;
+    size_t diagnostic_bytes = 0;
+    for (int i = 0; i < shnum; i++) {
+        const rpx_relocs::Section& s = sections[i];
+        uint32_t type = s.type, flags = s.flags, addr = s.addr, size = sizes[i];
+        const std::vector<uint8_t>& data = s.data;
         if (type == 0x80000004 && data.size() >= 0x30) {  // RPL file info
             out.sda_base = be32(&data[0x24]);
             out.sda2_base = be32(&data[0x28]);
             out.stack_size = be32(&data[0x2C]);
+        }
+        if (crash_memory::enabled() && (flags & 2)) {
+            crash_memory::Section section{addr, flags, {}, type == 8 ? uint64_t(size) : uint64_t(data.size())};
+            if ((flags & 7) == 6 && addr >= 0x02000000 && uint64_t(addr) + data.size() <= 0x10000000 && data.size() <= 16 * 1024 * 1024 - diagnostic_bytes) {
+                section.bytes = data; diagnostic_bytes += data.size();
+            }
+            diagnostic_sections.push_back(std::move(section));
         }
         // allocated sections in the text/data regions
         if ((flags & 2) && addr >= 0x02000000 && addr < 0xC0000000) {
@@ -211,11 +245,14 @@ bool load_rpx(const std::string& path, LoadedModule& out) {
             }
         }
     }
+    crash_memory::install(std::move(diagnostic_sections), PPC_MEM_BASE);
     return true;
 }
 
 // ---------------------------------------------------------------- dispatch
 namespace dispatch {
+static detail::StartupSeal native_text_seal;
+static PpcFunc* sealed_text_table=nullptr;
 static constexpr uint32_t kTextBase = 0x02000000;
 static constexpr uint32_t kTextSize = 0x01000000;  // 16 MiB covers cking.rpx .text
 static PpcFunc* g_text_table;                        // indexed by (addr - kTextBase) / 4
@@ -230,6 +267,8 @@ static std::atomic<uint32_t> g_next_host{mem::kHleFuncBase};
 static std::unordered_map<uint32_t, std::string> g_host_names;
 
 void init() {
+    auto mutation=native_text_seal.lock();
+    if(!native_text_seal.begin_initialize())return;
     g_text_table = (PpcFunc*)calloc(kTextSize / 4, sizeof(PpcFunc));
     for (unsigned i = 0; i < g_recomp_func_count; i++) set(g_recomp_funcs[i].addr, g_recomp_funcs[i].fn);
     // imported functions are reachable through their import slot addresses
@@ -239,6 +278,8 @@ void init() {
 
 void set(uint32_t addr, PpcFunc fn) {
     if (addr - kTextBase < kTextSize) {
+        auto mutation=native_text_seal.lock();
+        if(!native_text_seal.writable())return;
         g_text_table[(addr - kTextBase) >> 2] = fn;
         return;
     }
@@ -247,6 +288,14 @@ void set(uint32_t addr, PpcFunc fn) {
     std::unique_lock lk(g_other_mutex);
     g_other[addr] = fn;
 }
+
+bool seal_native_text() noexcept {try{
+    auto mutation=native_text_seal.lock();
+    if(!g_text_table||!native_text_seal.seal())return false;
+    if(!sealed_text_table)sealed_text_table=g_text_table;
+    return sealed_text_table==g_text_table;
+}catch(...){return false;}}
+bool native_text_sealed() noexcept{try{auto mutation=native_text_seal.lock();return native_text_seal.current()&&sealed_text_table&&sealed_text_table==g_text_table;}catch(...){return false;}}
 
 PpcFunc lookup(uint32_t addr) {
     if (addr - kTextBase < kTextSize) return g_text_table[(addr - kTextBase) >> 2];
@@ -274,10 +323,26 @@ uint32_t register_host(PpcFunc fn, const char* name) {
 }
 }  // namespace dispatch
 
+extern "C" void ppc_host_call(Cpu* c, PpcFunc fn) {
+    exception_report::boundary<GuestExit>("native game callback", [&] { fn(c); });
+}
+
 extern "C" void ppc_dispatch(Cpu* c) {
+    if (mainprof::on(c)) mainprof::bump(mainprof::g_dispatches);
     PpcFunc f = dispatch::lookup(c->pc);
     if (!f) fatal("indirect branch to unknown address %08X (lr=%08X ctr=%08X)", c->pc, c->lr, c->ctr);
+    if (c->pc - dispatch::kSlotBase < dispatch::kSlotSize ||
+        c->pc - mem::kHleFuncBase < dispatch::kHostSize) {
+        ppc_host_call(c, f);
+        return;
+    }
     MUSTTAIL return f(c);
+}
+
+// checking builds of the recompiler (tools/recomp/recomp.py): TPHD_RECOMP_CR_CHECK=1 poisons the CR
+// bits the liveness pass drops, and reading one stops here
+extern "C" void ppc_cr_poisoned(Cpu* c, int bit, uint32_t addr) {
+    fatal("CR liveness: bit %d read at %08X without a live store (lr=%08X)", bit, addr, c->lr);
 }
 
 uint32_t guest_call(Cpu* c, uint32_t fn, std::initializer_list<uint32_t> args) {

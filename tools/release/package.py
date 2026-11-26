@@ -38,6 +38,11 @@ TOOL_FILES = [
     "tools/recomp/recomp.py",
     "tools/recomp/analyze.py",
     "tools/recomp/ppc2c.py",
+    "tools/recomp/builds.py",
+    "tools/recomp/crlive.py",
+    "tools/recomp/leaflocal.py",
+    "tools/recomp/rawstore.py",
+    "tools/recomp/ppc_nan.h",
 ]
 INSTALLER_FILES = [
     "tools/installer/setup.py",

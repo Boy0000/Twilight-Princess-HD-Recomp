@@ -1,3 +1,9 @@
+#include "hidden_tv.h"
+#include "background_shaders.h"
+#include "deferred_dispatch.h"
+#include "../../exception_report.h"
+#include "gfx/depth_peek.h"
+#include "runtime.h"
 #include "backend.h"
 #include "gx2/gx2.h"
 #include <zlib.h>
@@ -12,6 +18,67 @@
 #include <vector>
 
 namespace gfxvk {
+// Adapted from the fork's peek_z readback; answers retire with the GPU submission.
+void peek_submitted();  // backend.cpp: the submission that carries this copy, for peek_retire
+void peek_z(const uint32_t* cells, uint32_t n) {
+    ::gfx::depth_peek::AnswerGuard guard;  // answered here unless the copy's completion takes it over
+    const uint64_t ticket = ::gfx::depth_peek::next_ticket();  // one per request, in request order
+    Surface* depth = nullptr;
+    auto range = R.surfaces.equal_range(R.mainDepthAddr);
+    for (auto it = range.first; it != range.second; ++it) {
+        auto* s = it->second.get();
+        if (s->isDepth && s->width == 1280 && s->height == 720 && s->image &&
+            (!depth || s->writeSeq > depth->writeSeq)) depth = s;
+    }
+    uint32_t points = std::min(n / 3, 64u);
+    if (!depth || !points) return;
+    // Shader compile Fast: the game reads this depth buffer back, so draws into it keep the exact
+    // wait from now on; if one was left out in this frame already, the frame answers no peek and the
+    // game keeps its previous answers, from a complete frame
+    if (bgshaders::enabled()) bgshaders::tracker().peeked(depth->addr, R.frame);
+    if (bgshaders::tracker().left_out_in(depth->addr, R.frame)) { bgshaders::peek_withheld(); return; }
+    VkFormat format = depth->fmt.pixel;
+    if (format != VK_FORMAT_D32_SFLOAT && format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+        format != VK_FORMAT_D16_UNORM) return;
+    Buffer staging = create_readback_buffer(points * 4);
+    std::vector<VkBufferImageCopy> regions(points);
+    std::vector<uint32_t> destinations(points);
+    for (uint32_t i = 0; i < points; i++) {
+        auto& r = regions[i];
+        r.bufferOffset = i * 4;
+        r.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT,0,0,1};
+        r.imageOffset = {::gfx::depth_peek::pixel(cells[i*3],depth->extent.width,640),
+            ::gfx::depth_peek::pixel(cells[i*3+1],depth->extent.height,480),0};
+        r.imageExtent = {1,1,1};
+        destinations[i] = cells[i*3+2];
+    }
+    transition_image(depth,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    record::vkCmdCopyImageToBuffer(command_buffer(),depth->image,depth->layout,staging.buffer,points,regions.data());
+    derive_dependency(staging.use,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    transition_buffer(staging,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+    R.completions.push_back([staging, destinations, points, format, ticket] {
+        const auto* raw = static_cast<const uint8_t*>(staging.mapped);
+        std::vector<uint32_t> depths(points);
+        for (uint32_t i = 0; i < points; i++) {
+            if (format == VK_FORMAT_D16_UNORM) {
+                uint16_t v; memcpy(&v,raw+i*4,2);
+                depths[i] = v == 0xFFFF ? 0xFFFFFF : uint32_t(v) << 8;
+            } else {
+                float v; memcpy(&v,raw+i*4,4);
+                depths[i] = ::gfx::depth_peek::from_float(v);
+            }
+        }
+        ::gfx::depth_peek::publish(ticket,destinations,depths);
+        ::gfx::depth_peek::answered();
+    });
+    guard.handed = true;
+    defer_buffer(staging);
+    // the game reads the answers at its next step: submit this copy now; the render thread retires
+    // it while the game waits for it at its swap (peek_retire, depth_peek.h)
+    if (::gfx::depth_peek::mode() == 2) flush();  // test: the former synchronous copy
+    else if (::gfx::depth_peek::synchronous()) { flush_async(); peek_submitted(); }
+}
+
 uint64_t frame_count();
 namespace {
 struct Request {uint64_t frame;std::string path;};
@@ -19,7 +86,7 @@ std::mutex captureMutex;
 std::vector<Request> captures;
 void be32(std::vector<uint8_t>& output,uint32_t value){for(int shift=24;shift>=0;shift-=8)output.push_back(uint8_t(value>>shift));}
 void chunk(std::vector<uint8_t>& png,const char* type,const std::vector<uint8_t>& data) {
- if(data.size()>std::numeric_limits<uint32_t>::max())throw std::runtime_error("PNG chunk too large");
+ if(data.size()>std::numeric_limits<uint32_t>::max())exception_report::raise("PNG chunk too large");
  be32(png,uint32_t(data.size()));size_t begin=png.size();png.insert(png.end(),type,type+4);png.insert(png.end(),data.begin(),data.end());
  uLong crc=crc32(0,Z_NULL,0);crc=crc32(crc,png.data()+begin,uInt(data.size()+4));be32(png,uint32_t(crc));
 }
@@ -27,9 +94,9 @@ void write_png(const std::string& path,uint32_t width,uint32_t height,const std:
  size_t row=size_t(width)*4;std::vector<uint8_t> scanlines((row+1)*height);
  for(uint32_t y=0;y<height;++y){scanlines[y*(row+1)]=0;memcpy(scanlines.data()+y*(row+1)+1,rgba.data()+y*row,row);}
  uLongf compressedSize=compressBound(uLong(scanlines.size()));std::vector<uint8_t> compressed(compressedSize);
- if(compress2(compressed.data(),&compressedSize,scanlines.data(),uLong(scanlines.size()),Z_BEST_SPEED)!=Z_OK)throw std::runtime_error("PNG zlib compression failed");compressed.resize(compressedSize);
+ if(compress2(compressed.data(),&compressedSize,scanlines.data(),uLong(scanlines.size()),Z_BEST_SPEED)!=Z_OK)exception_report::raise("PNG zlib compression failed");compressed.resize(compressedSize);
  std::vector<uint8_t> png{137,80,78,71,13,10,26,10},header;be32(header,width);be32(header,height);header.insert(header.end(),{8,6,0,0,0});chunk(png,"IHDR",header);chunk(png,"IDAT",compressed);chunk(png,"IEND",{});
- FILE* file=fopen(path.c_str(),"wb");if(!file)throw std::runtime_error("cannot open PNG "+path);size_t written=fwrite(png.data(),1,png.size(),file);int result=fclose(file);if(written!=png.size()||result)throw std::runtime_error("cannot write PNG "+path);
+ FILE* file=fopen(path.c_str(),"wb");if(!file)exception_report::raise("cannot open PNG "+path);size_t written=fwrite(png.data(),1,png.size(),file);int result=fclose(file);if(written!=png.size()||result)exception_report::raise("cannot write PNG "+path);
 }
 float half(uint16_t value) {
  unsigned exponent=(value>>10)&31,mantissa=value&1023;float magnitude;
@@ -47,17 +114,17 @@ std::vector<uint8_t> read_rgba(Surface& source,bool encodeSrgb) {
  case VK_FORMAT_R8_UNORM:bytes=1;break;
  case VK_FORMAT_R16G16B16A16_SFLOAT:bytes=8;break;
  case VK_FORMAT_R32G32B32A32_SFLOAT:bytes=16;break;
- default:throw std::runtime_error("unsupported TV PNG capture VkFormat "+std::to_string(source.fmt.pixel));
+ default:exception_report::raise("unsupported TV PNG capture VkFormat "+std::to_string(source.fmt.pixel));
  }
  uint32_t width=source.extent.width,height=source.extent.height;
- if(!width||!height||size_t(width)>std::numeric_limits<size_t>::max()/height/bytes)throw std::runtime_error("invalid capture dimensions");
+ if(!width||!height||size_t(width)>std::numeric_limits<size_t>::max()/height/bytes)exception_report::raise("invalid capture dimensions");
  size_t count=size_t(width)*height;
  Buffer buffer=create_readback_buffer(count*bytes);
  try {
   transition_image(&source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-  VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={width,height,1};auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,source.image,source.layout,buffer.buffer,1,&region);
-  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=buffer.buffer;barrier.size=VK_WHOLE_SIZE;
-  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);flush();
+  VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={width,height,1};auto cmd=command_buffer();record::vkCmdCopyImageToBuffer(cmd,source.image,source.layout,buffer.buffer,1,&region);
+  derive_dependency(buffer.use,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+  transition_buffer(buffer,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);flush();
   const auto* raw=static_cast<const uint8_t*>(buffer.mapped);std::vector<uint8_t> rgba(count*4);
   for(size_t i=0;i<count;++i) {
    float color[3]{};const uint8_t* pixel=raw+i*bytes;
@@ -90,8 +157,9 @@ void service_captures() {
  std::vector<std::string> paths;
  {std::lock_guard lock(captureMutex);for(auto it=captures.begin();it!=captures.end();)if(it->frame<=frame_count()){paths.push_back(std::move(it->path));it=captures.erase(it);}else ++it;}
  if(paths.empty())return;
+ hidden_tv_materialize("a TV capture");  // (hidden_tv.h)
  try {
-  auto& source=*R.tv.scan;auto rgba=read_rgba(source,R.tv.srgb.load());
+  auto& source=*R.tv.scan;auto rgba=read_rgba(source,R.tv.scanSrgb);
   for(const auto& path:paths)try {write_png(path,source.extent.width,source.extent.height,rgba);fprintf(stderr,"[gfx] wrote %s (%ux%u)\n",path.c_str(),source.extent.width,source.extent.height);}catch(const std::exception& e){fprintf(stderr,"[gfx] PNG capture failed: %s\n",e.what());}
  }catch(const std::exception& e){fprintf(stderr,"[gfx] TV capture failed: %s\n",e.what());}
 }

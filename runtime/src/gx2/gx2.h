@@ -1,6 +1,7 @@
 // Internal interfaces between the GX2 layer and the renderer.
 #pragma once
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 
 struct LatteFetchShader;
@@ -17,6 +18,10 @@ struct ShaderKeyDirtyStats {
 ShaderKeyDirtyStats shader_key_dirty_stats(); // Render-thread diagnostics.
 uint32_t color_buffer_address(const GX2::GX2ColorBuffer* cb);
 LatteFetchShader* build_fetch_shader(uint32_t program);  // from our encoded fetch "program"
+// Local head-start semantic attributes, never guest GPU instructions. Validates
+// the whole WWFA0001 payload before constructing a parsed fetch shader.
+LatteFetchShader* decode_fetch_attributes(uint32_t program, uint32_t size, uint64_t* sourceHash);
+void normalize_fetch_shader(LatteFetchShader* fetch);
 // Uncapped (debug only: settings overlay > Graphics; TPHD_UNCAPPED=1 for any renderer, and the older
 // TPHD_VK_UNCAPPED=1 with Vulkan): flips no longer wait for the virtual vsync and presentation no
 // longer waits for the display (Metal: displaySyncEnabled off; Vulkan: immediate or mailbox), so the
@@ -24,6 +29,15 @@ LatteFetchShader* build_fetch_shader(uint32_t program);  // from our encoded fet
 // Not saved.
 bool uncapped();
 void set_uncapped(bool on);
+// Paced frame interpolation at 120/240 fps (interp.cpp): the time the next logic step's frame is due
+// on the virtual vsync (its step's slot, gx2/vsync_pacing.h); false if there is none yet
+bool next_step_time(std::chrono::steady_clock::time_point& at);
+void drop_step_slot();  // a logic pass more than a step late: the schedule starts anew
+int step_frames();      // 40 fps: frames the next logic step has before the one after it (1 or 2; 0: no slot)
+#ifdef __ANDROID__
+// The XR session first gates new presents, then waits for existing surface writes.
+void quiesce_quest_presentation();
+#endif
 // Turbo (the built-in mod "turbo", while its key is held): unpaced as with Uncapped, not shown as a debug state.
 bool turbo();
 void set_turbo(bool on);

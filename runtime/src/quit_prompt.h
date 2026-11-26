@@ -8,7 +8,12 @@
 
 namespace quitprompt {
 
-// the save state slot "Save State and Quit" writes (Save States menu, Shift+F2)
+// the wording of the question, shared by the macOS sheet (gfx/quit_prompt.mm) and Settings > Quit Game
+// (overlay/quit_dialog.h, every platform)
+constexpr const char* kTitle = "Quit Twilight Princess HD?";
+constexpr const char* kProgressLost = "Progress since your last in-game save is lost.";
+
+// the save state slot "Save State and Quit" writes (Save States menu, Shift+F1)
 constexpr int kSaveSlot = 1;
 
 // a save file is being played: not before the game's first stage (boot), nor on the title screen and file select

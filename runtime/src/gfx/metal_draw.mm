@@ -1,3 +1,12 @@
+#include "gamepad_backdrop.h"
+#include "metal_gamepad_backdrop.h"
+#include "metal_draw_replay.h"
+#include "metal_backdrop_source.h"
+#include <optional>
+#include "background_shaders.h"
+#include "aspect.h"
+#include "aspect_panes.h"
+#include "renderer.h"
 #include <chrono>
 extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relevant register changes
 // Draw calls: shader translation (via the vendored decompiler), pipelines,
@@ -5,7 +14,14 @@ extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relev
 // MSL the decompiler emits (as used by Cemu's Metal renderer).
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "gfx/area_sample.h"
-#include "look.h"
+#include "gfx/sharp_text.h"
+#include "gfx/msl_depth_output.h"
+#include "gfx/sampler_lod_bias.h"
+#include "gfx/shader_linkage.h"
+#include "render_objects.h"
+#include "pipeline_groups.h"
+#include "gfx/shader_identity.h"
+#include "gfx/target_draw_history.h"
 #include "Cafe/HW/Latte/Core/LatteCachedFBO.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
@@ -17,11 +33,17 @@ extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relev
 #include "gx2/gx2_cmd.h"
 #include "write_watch.h"
 #include "metal.h"
+#include "metal_cache_file.h"
+#include "metal_recipe_keys.h"
+#include "gfx/artistic_mips.h"
+#include "cloud_proto.h"
 #include "runtime.h"
 #include "util/helpers/StringBuf.h"
+#include <compression.h>
 
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <cstdarg>
 #include <ctime>
@@ -30,6 +52,8 @@ extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relev
 #include <zlib.h>
 
 LatteDecompilerShader* FinishDecompiledShader(LatteDecompilerOutput_t& decompilerOutput);
+Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_RESOURCE_WORD1_N& texUnitWord1,
+                                                      const Latte::LATTE_SQ_TEX_RESOURCE_WORD4_N& texUnitWord4);
 LatteFetchShader* LatteShaderRecompiler_createFetchShader(LatteFetchShader::CacheHash fsHash, uint32* contextRegister,
                                                            uint32* fsProgramCode, uint32 fsProgramSize);
 
@@ -85,18 +109,9 @@ const char* capture_begin_frame() {
     return g_capture_dir.c_str();
 }
 
-// fast 64-bit hash over 8-byte words (tail handled bytewise)
+// fast 64-bit hash over 8-byte words (shared with the Vulkan setup preparation: metal_recipe_keys.h)
 static uint64_t hash_bytes(const void* data, size_t n, uint64_t h = 0x9E3779B97F4A7C15ull) {
-    const uint8_t* p = (const uint8_t*)data;
-    size_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t v;
-        memcpy(&v, p + i, 8);
-        h = (h ^ v) * 0xFF51AFD7ED558CCDull;
-        h ^= h >> 32;
-    }
-    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h ^ (h >> 29);
+    return gfx::mtlkey::hash_bytes(data, n, h);
 }
 
 // shader programs rarely change in place: cache their hash per address, revalidated once per frame
@@ -130,11 +145,14 @@ static std::mutex g_pool_mutex;
 static std::vector<id<MTLBuffer>> g_pool_free;
 static std::vector<id<MTLBuffer>> g_pool_used;
 static id<MTLBuffer> g_pool_cur = nil;
+// bumped whenever the current chunk changes: a recycled chunk can come back as the same object, so
+// "still the current chunk" is a generation, not a pointer comparison
+static uint64_t g_pool_gen = 0;
 static uint32_t g_pool_pos = 0;
 constexpr uint32_t kPoolChunk = 8 << 20;
 
-static Upload upload(const void* data, uint32_t size) {
-    size = (size + 255) & ~255u;
+// room for size bytes (a multiple of 256) in the current chunk, starting a new one when it is full
+static Upload reserve(uint32_t size) {
     if (!g_pool_cur || g_pool_pos + size > g_pool_cur.length) {
         std::lock_guard<std::mutex> lk(g_pool_mutex);
         if (g_pool_cur) g_pool_used.push_back(g_pool_cur);
@@ -147,23 +165,142 @@ static Upload upload(const void* data, uint32_t size) {
                 break;
             }
         if (!g_pool_cur) g_pool_cur = [R.device newBufferWithLength:want options:MTLResourceStorageModeShared];
+        ++g_pool_gen;
         g_pool_pos = 0;
     }
     Upload u{g_pool_cur, g_pool_pos};
-    memcpy((uint8_t*)g_pool_cur.contents + g_pool_pos, data, size);
-    rprof::add_upload(size);
     g_pool_pos += size;
     return u;
 }
 
+static Upload upload(const void* data, uint32_t size) {
+    size = (size + 255) & ~255u;
+    Upload u = reserve(size);
+    memcpy((uint8_t*)u.buf.contents + u.offset, data, size);
+    rprof::add_upload(size);
+    return u;
+}
+
+// Texture staging (TPHD_MTL_TEXTURE_STAGING): "pool" copies each level through the upload pool (recycled
+// when the command buffer completes) while the command buffer's texture staging stays within
+// TPHD_MTL_TEXTURE_STAGING_MB (default 16) and the level fits a pool chunk; anything else, and "buffer" (the
+// default), gets its own buffer (newBufferWithBytes). Idea after aurora's per-frame staging (MIT;
+// lib/gfx/texture.cpp); no code taken.
+static size_t g_texture_staging_bytes;  // in the recording command buffer (pool_retire resets it)
+uint64_t g_stat_staging_pool, g_stat_staging_pool_bytes, g_stat_staging_buffers, g_stat_staging_buffer_bytes;
+bool texture_staging(const void* data, size_t size, id<MTLBuffer>* buf, NSUInteger* offset) {
+    static const bool pool = [] {
+        const char* e = getenv("TPHD_MTL_TEXTURE_STAGING");
+        if (e && *e) LOG("[gfx] texture staging: %s (TPHD_MTL_TEXTURE_STAGING=%s)", strcmp(e, "pool") ? "own buffers" : "upload pool", e);
+        return e && !strcmp(e, "pool");
+    }();
+    static const size_t budget = [] {
+        const char* e = getenv("TPHD_MTL_TEXTURE_STAGING_MB");
+        return size_t(e && *e ? std::max(0, atoi(e)) : 16) << 20;
+    }();
+    if (!pool || !size || size > kPoolChunk || g_texture_staging_bytes + size > budget) {
+        ++g_stat_staging_buffers;
+        g_stat_staging_buffer_bytes += size;
+        return false;
+    }
+    Upload u = reserve(uint32_t((size + 255) & ~size_t(255)));
+    memcpy((uint8_t*)u.buf.contents + u.offset, data, size);
+    rprof::add_upload(rprof::kUpTexture, size);
+    g_texture_staging_bytes += size;
+    ++g_stat_staging_pool;
+    g_stat_staging_pool_bytes += size;
+    *buf = u.buf;
+    *offset = u.offset;
+    return true;
+}
+
+// Submitted uniform blocks (gx2/submitted_uniforms.h): uploaded once per submission and reused by
+// the draws of the call while the upload chunk they are in is still the current one (a retired
+// chunk is recycled when its command buffer completes)
+static Upload submitted_upload(uint32_t addr, uint32_t size, const uint8_t* bytes) {
+    struct Item { uint32_t size; Upload u; };
+    static std::unordered_map<uint32_t, Item> items;
+    static uint64_t itemsFor = 0;
+    static uint64_t itemsChunk = ~0ull;  // g_pool_gen of the chunk the items are in
+    if (itemsFor != gx2::submitted_uniforms_id() || itemsChunk != g_pool_gen) {
+        items.clear();
+        itemsFor = gx2::submitted_uniforms_id();
+    }
+    auto it = items.find(addr);
+    if (it != items.end() && it->second.size == size) return it->second.u;
+    Upload u = upload(bytes, size);
+    if (itemsChunk != g_pool_gen) {  // the upload began a new chunk: the earlier items are in a retired one
+        items.clear();
+        itemsChunk = g_pool_gen;
+    }
+    items[addr] = {size, u};
+    return u;
+}
+
+// Vertex buffers and uniform blocks the CPU rewrites. Metal binds them straight from guest memory,
+// and the GPU reads them when it runs, after the render thread recorded the draw; by then the game may
+// already have written the next frame's data into a dynamic buffer, so what a draw showed depended on
+// GPU timing (pictures differed from run to run). A range is bound from guest memory while the CPU
+// never writes it after its first use (static meshes: no copy); once a write to it is seen
+// (write_watch.h), it is copied at record time like Vulkan does, and that copy is reused by later
+// draws while the range is unchanged and its upload chunk is current. Without write tracking: as
+// before. (Uniform blocks of display lists use their submitted bytes, gx2/submitted_uniforms.h.)
+// TPHD_METAL_VB_COPY=0 / TPHD_METAL_UBO_COPY=0 bind those from guest memory again (comparisons).
+enum GuestRangeKind { kRangeVertex, kRangeUniform, kRangeKinds };
+struct GuestRange {
+    uint64_t stamp = 0;          // write stamp when armed (static) or when copied (dynamic)
+    uint64_t checkedFrame = ~0ull, seq = 0;
+    bool dynamic = false;
+    Upload copy{nil, 0};
+    uint64_t copyGen = ~0ull;    // g_pool_gen of the chunk holding the copy
+};
+static std::unordered_map<uint64_t, GuestRange> g_guest_ranges[kRangeKinds];
+static uint64_t g_range_copy_bytes[kRangeKinds], g_range_copies[kRangeKinds];
+static bool rewritten_copy(GuestRangeKind kind, uint32_t addr, uint32_t size, Upload& out) {
+    static const bool off[kRangeKinds] = {
+        getenv("TPHD_METAL_VB_COPY") && !atoi(getenv("TPHD_METAL_VB_COPY")),
+        getenv("TPHD_METAL_UBO_COPY") && !atoi(getenv("TPHD_METAL_UBO_COPY"))};
+    if (off[kind] || !wwatch::active() || !size) return false;
+    GuestRange& r = g_guest_ranges[kind][(uint64_t)addr << 32 | size];
+    if (!r.dynamic) {
+        if (r.checkedFrame == ~0ull) { r.stamp = wwatch::arm(addr, size); r.checkedFrame = R.frame; return false; }
+        if (r.checkedFrame == R.frame) return false;  // checked this frame
+        r.checkedFrame = R.frame;
+        if (!wwatch::written_since(addr, size, r.stamp)) return false;
+        r.dynamic = true;
+        r.copy = Upload{nil, 0};
+    }
+    const uint64_t seq = wwatch::write_seq();
+    if (r.copy.buf && r.copyGen == g_pool_gen && (r.seq == seq || !wwatch::written_since(addr, size, r.stamp))) {
+        r.seq = seq;
+        out = r.copy;
+        return true;
+    }
+    r.stamp = wwatch::arm(addr, size);  // arm before reading (write_watch.h)
+    r.seq = wwatch::write_seq();
+    out = r.copy = upload(mem::ptr(addr), size);
+    r.copyGen = g_pool_gen;
+    g_range_copy_bytes[kind] += size;
+    ++g_range_copies[kind];
+    return true;
+}
+
 // called before a command buffer commits: buffers used so far are recycled when it completes
 void pool_retire(id<MTLCommandBuffer> cmd) {
+    g_texture_staging_bytes = 0;
+    // the GPU timeline of the performance report (render_prof.h add_gpu_span): this command buffer's GPU interval
+    if (rprof::enabled())
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.GPUEndTime > done.GPUStartTime && done.GPUStartTime > 0)
+                rprof::add_gpu_span(done.GPUStartTime * 1e9, done.GPUEndTime * 1e9);
+        }];
     std::vector<id<MTLBuffer>> used;
     {
         std::lock_guard<std::mutex> lk(g_pool_mutex);
         if (g_pool_cur) {
             g_pool_used.push_back(g_pool_cur);
             g_pool_cur = nil;
+            ++g_pool_gen;
         }
         used.swap(g_pool_used);
     }
@@ -184,13 +321,28 @@ static std::unordered_map<uint64_t, LatteFetchShader*> g_fetch;
 static LatteFetchShader* get_fetch_shader(const uint32_t* regs, uint64_t* keyOut) {
     uint32_t prog = regs[mmSQ_PGM_START_FS] << 8;
     if (!prog) return nullptr;
+    if (uint64_t(prog) + 32 <= 0x100000000ull && !memcmp(mem::ptr(prog), "WWFA0001", 8)) {
+        const uint8_t* p = mem::ptr(prog);
+        auto word = [](const uint8_t* q) { return uint32_t(q[0]) | uint32_t(q[1]) << 8 |
+            uint32_t(q[2]) << 16 | uint32_t(q[3]) << 24; };
+        const uint32_t count = word(p + 16);
+        if (count > 64) return nullptr;
+        const uint64_t h = gfx::mtlkey::mix_strides(regs, uint64_t(word(p + 24)) | uint64_t(word(p + 28)) << 32);
+        *keyOut = h;
+        if (auto it = g_fetch.find(h); it != g_fetch.end()) return it->second;
+        auto* fs = gx2::decode_fetch_attributes(prog, 32 + count * 52, nullptr);
+        if (fs) {
+            fs->CheckIfVerticesNeedManualFetchMtl(const_cast<uint32_t*>(regs));
+            g_fetch.emplace(h, fs);
+        }
+        return fs;
+    }
     // either our compact encoding (from GX2InitFetchShaderEx) or real fetch shader microcode shipped with the game
     bool ours = ld32(prog) == 0x57574653;
     uint32_t size = ours ? 16 + ld32(prog + 4) * 16 : regs[mmSQ_PGM_START_FS + 1] << 3;
     if (size > 0x1000) return nullptr;
-    uint64_t h = hash_bytes(mem::ptr(prog), size);
     // strides decide between vertex-descriptor fetch and manual fetch in the shader
-    for (uint32_t b = 0; b < 16; b++) h = (h ^ ((regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + b * 7 + 2] >> 11) & 0xFFFF)) * 1099511628211ull;
+    const uint64_t h = gfx::mtlkey::mix_strides(regs, hash_bytes(mem::ptr(prog), size));
     *keyOut = h;
     auto it = g_fetch.find(h);
     if (it != g_fetch.end()) return it->second;
@@ -228,12 +380,19 @@ static void compile_done(std::atomic<int>& st, int v) {
 
 struct Shader {
     uint64_t key = 0;
+    gfx::ProgramKind kind = gfx::ProgramKind::Other;
+    uint32_t gatherUnits = 0;                 // pixel: the units it gathers from (area_sample::gathered_units)
     LatteDecompilerShader* dec = nullptr;
     id<MTLFunction> fn = nil;                 // valid once state == CS_READY
     std::atomic<int> state{CS_PENDING};
     int attempts = 0;                         // Metal compiles started (render thread)
     uint64_t retryFrame = 0;                  // a failed compile is retried from this frame on (0: not scheduled)
-    bool lodBias = false;                     // reads the texture units' LOD bias (add_lod_bias)
+    std::vector<uint8_t> packed;              // a deferred compile's MSL, LZ4 (pack_source); empty: none
+    uint32_t packedLen = 0;                   // its length unpacked
+    // pixel shaders that write depth: the same program without its depth output, for pipelines without a
+    // depth attachment (gfx/msl_depth_output.h, get_pipeline); compiled on first use. Same key (recipes
+    // name the shader), own copy of the translation's metadata (depthMask off) and source.
+    Shader* noDepth = nullptr;
 };
 
 // A Metal compile or pipeline build can fail for reasons that have nothing to do with the source:
@@ -340,37 +499,138 @@ static std::string snap_texcoords(const char* src) {
     return out;
 }
 
-// Texture sharpness (look::lod_bias): Metal samplers have no LOD bias, so a pixel shader's samples of 2D textures
-// with the LOD left to the GPU get bias(tphd_lod[unit]), from a buffer bind_stage fills for each draw: the option's
-// bias for mipmapped assets, 0 for everything else (the game's render targets). A change needs no recompile. The
-// sampler's own bias (SQ_TEX_SAMPLER_WORD1 LOD_BIAS) is not applied, as in Cemu's Metal renderer.
-constexpr int kLodBiasBuffer = 30;  // above a pixel shader's own buffers (support and uniform buffers, from 0)
-static bool add_lod_bias(std::string& s) {
-    static const char kMain[] = "fragment FragmentOut main0(", kCall[] = ".sample(samplr";
-    const size_t entry = s.find(kMain);
-    if (entry == std::string::npos) return false;
-    std::vector<std::pair<size_t, int>> ins;  // (where ", bias(...)" goes, unit)
-    for (size_t p = s.find(kCall, entry); p != std::string::npos; p = s.find(kCall, p + 1)) {
-        size_t d = p;
-        while (d > 0 && isdigit((unsigned char)s[d - 1])) d--;
-        if (d == p || d < 3 || s.compare(d - 3, 3, "tex")) continue;
-        const int t = atoi(s.c_str() + d);
-        if (t >= 18 || s.find("texture2d<float> tex" + std::to_string(t) + " [[", entry) == std::string::npos) continue;
-        // arguments: sampler, coordinates, then an offset or nothing (anything else is an explicit LOD or gradient)
-        size_t e = p + 7, second = 0;
-        int depth = 0, commas = 0;
-        for (; e < s.size(); e++) {
-            if (s[e] == '(') depth++;
-            else if (s[e] == ')' && --depth == 0) break;
-            else if (s[e] == ',' && depth == 1 && ++commas == 2) second = e;
-        }
-        if (e >= s.size() || commas > 2 || (commas == 2 && s.compare(second + 1, 5, "int2("))) continue;
-        ins.push_back({commas == 2 ? second : e, t});
+// A shader's MSL (dec->strBuf_shaderSource, 5-25 KB) is the only copy of its translation: it stays while a
+// compile may still need it (a deferred compile, a retry after a failure, TPHD_MTL_SHADER_KEY_VERIFY's
+// comparisons) and goes once the compile succeeded. The cache replay translates every known shader at
+// startup and compiles them a few per frame afterwards: their texts waiting meanwhile (over 100 MB) left
+// holes all over the heap that it could not hand back once freed, so a deferred compile's text waits
+// LZ4-packed (pack_source; shader text packs several times smaller) and is unpacked for the compile.
+// Completion handlers queue a compiled shader; the render thread frees its source
+// (release_compiled_sources, from cache_warm_step), as only it reads the source.
+static bool key_verify();
+static std::mutex g_compiled_mu;
+static std::vector<Shader*> g_compiled;  // g_compiled_mu
+static void release_source(Shader* s) {
+    if (!s->dec || key_verify()) return;
+    delete s->dec->strBuf_shaderSource;
+    s->dec->strBuf_shaderSource = nullptr;
+    std::vector<uint8_t>().swap(s->packed);
+}
+static void pack_source(Shader* s) {
+    if (!s->dec || !s->dec->strBuf_shaderSource || key_verify()) return;
+    const char* src = s->dec->strBuf_shaderSource->c_str();
+    const size_t n = strlen(src);
+    static std::vector<uint8_t> scratch;  // render thread
+    scratch.resize(n + 64);
+    const size_t m = compression_encode_buffer(scratch.data(), scratch.size(), (const uint8_t*)src, n, nullptr, COMPRESSION_LZ4);
+    if (!m || m >= n) return;  // kept as text
+    s->packed.assign(scratch.begin(), scratch.begin() + m);
+    s->packedLen = uint32_t(n);
+    delete s->dec->strBuf_shaderSource;
+    s->dec->strBuf_shaderSource = nullptr;
+}
+// the MSL to compile: the text, or the packed text unpacked ("" if neither is there)
+static std::string shader_source(const Shader* s) {
+    if (s->dec && s->dec->strBuf_shaderSource) return s->dec->strBuf_shaderSource->c_str();
+    if (s->packed.empty()) return {};
+    std::string t(s->packedLen, '\0');
+    if (compression_decode_buffer((uint8_t*)t.data(), t.size(), s->packed.data(), s->packed.size(), nullptr, COMPRESSION_LZ4) != t.size())
+        return {};
+    return t;
+}
+static void release_compiled_sources() {
+    std::vector<Shader*> done;
+    {
+        std::lock_guard<std::mutex> lk(g_compiled_mu);
+        done.swap(g_compiled);
     }
-    if (ins.empty()) return false;
-    std::sort(ins.begin(), ins.end());
-    for (auto it = ins.rbegin(); it != ins.rend(); ++it) s.insert(it->first, ", bias(tphd_lod[" + std::to_string(it->second) + "])");
-    s.insert(entry + strlen(kMain), "constant float* tphd_lod [[buffer(" + std::to_string(kLodBiasBuffer) + ")]], ");
+    for (Shader* s : done)
+        if (s->state.load(std::memory_order_acquire) == CS_READY) release_source(s);
+}
+
+// ---------------------------------------------------------------- packaged shader library
+// Every shader a launch replays, compiled once by setup, so the game compiles none and keeps no shader text.
+// Each function is named after a hash of the exact MSL it was built from (library_name): not the shader's key,
+// which depends on the order records are replayed in, while equal sources are one function. A shader whose
+// source differs (another setting, a mod, a game update) finds nothing and compiles as before.
+// Setup makes it with Xcode 26 or newer (its Metal compiler), as shaders.metallib next to the generation's
+// headstart.bin: the Metal warm (--warm-shaders) with TPHD_SHADERLIB_SOURCES=<folder> writes every shader's
+// source, and tools/installer/shader_library.py compiles them into one library. Without it the game compiles
+// its shaders as before.
+// TPHD_SHADERLIB=<path> overrides the location (else next to TPHD_HEADSTART, then the app's resources);
+// TPHD_SHADERLIB=0: none.
+static NSDictionary<NSString*, id<MTLLibrary>>* g_shaderlibs = nil;  // function name -> its library
+static size_t g_shaderlib_hits = 0, g_shaderlib_misses = 0;
+static const char* g_shaderlib_sources = [] { const char* e = getenv("TPHD_SHADERLIB_SOURCES"); return e && *e ? e : nullptr; }();
+static size_t g_shaderlib_sources_written = 0;
+
+static std::string library_name(const std::string& msl) {
+    char name[24];
+    snprintf(name, sizeof name, "w%016llx", (unsigned long long)hash_bytes(msl.data(), msl.size()));
+    return name;
+}
+
+static void shaderlib_load() {
+    if (g_shaderlib_sources) return;  // every shader written, none taken from an older library
+    const char* env = getenv("TPHD_SHADERLIB");
+    if (env && !strcmp(env, "0")) return;
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* path = env && *env ? [NSString stringWithUTF8String:env] : nil;
+    if (!path) {
+        if (const char* headstart = getenv("TPHD_HEADSTART"); headstart && *headstart && strcmp(headstart, "0")) {
+            NSString* next = [[[NSString stringWithUTF8String:headstart] stringByDeletingLastPathComponent]
+                stringByAppendingPathComponent:@"shaders.metallib"];
+            if ([fm fileExistsAtPath:next]) path = next;
+        }
+    }
+    if (!path) path = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metallib"];
+    if (!path || ![fm fileExistsAtPath:path]) {
+        if (env && *env) LOG("[gfx] shader library %s: not found", env);
+        return;
+    }
+    // the library now (milliseconds); each function's name finds it
+    NSError* err = nil;
+    id<MTLLibrary> lib = [R.device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
+    if (!lib) {
+        LOG("[gfx] shader library %s: %s", path.UTF8String, err.localizedDescription.UTF8String ?: "failed");
+        return;
+    }
+    NSMutableDictionary<NSString*, id<MTLLibrary>>* names = [NSMutableDictionary dictionary];
+    for (NSString* name in lib.functionNames) names[name] = lib;
+    if (!names.count) return;
+    g_shaderlibs = names;
+    LOG("[gfx] shader library %s: %zu functions", path.UTF8String, (size_t)names.count);
+}
+
+// a translated shader from the library (true: ready, its text gone)
+static bool shaderlib_take(Shader* s) {
+    if ((!g_shaderlibs && !g_shaderlib_sources) || !s->dec || !s->dec->strBuf_shaderSource) return false;
+    const std::string msl = snap_texcoords(s->dec->strBuf_shaderSource->c_str());
+    const std::string lname = library_name(msl);
+    if (g_shaderlib_sources) {
+        // the source as shader_library.py compiles it: compile_msl's own with the entry point renamed (the
+        // same source again, from another key, is already there: one function)
+        static const bool made = (mkdir(g_shaderlib_sources, 0755), true);
+        (void)made;
+        const std::string path = std::string(g_shaderlib_sources) + "/" + lname + ".metal";
+        struct stat st;
+        if (stat(path.c_str(), &st) != 0)
+            if (FILE* f = fopen(path.c_str(), "w")) {
+                std::string out = msl;
+                if (const size_t at = out.find(" main0("); at != std::string::npos) out.replace(at + 1, 5, lname);
+                fwrite(out.data(), 1, out.size(), f);
+                fclose(f);
+                g_shaderlib_sources_written++;
+            }
+        return false;
+    }
+    NSString* name = [NSString stringWithUTF8String:lname.c_str()];
+    id<MTLFunction> fn = [g_shaderlibs[name] newFunctionWithName:name];
+    if (!fn) { g_shaderlib_misses++; return false; }
+    g_shaderlib_hits++;
+    s->fn = fn;
+    s->state = CS_READY;
+    release_source(s);
     return true;
 }
 
@@ -409,17 +669,22 @@ static void compile_msl(Shader* sh, const char* rawSrc, uint64_t key) {
         if (!fn) { report_compile_error(src, key, err, attempt, lib != nil); sh->state = CS_FAILED; return; }
         sh->fn = fn;
         sh->state = CS_READY;
+        release_source(sh);
         return;
     }
     std::string copy = src;
     g_compiles_in_flight++;
     [R.device newLibraryWithSource:source options:opt completionHandler:^(id<MTLLibrary> lib, NSError* err) {
-        g_compiles_in_flight--;
         if (injectFailure) lib = nil;
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:entry] : nil;
-        if (!fn) { report_compile_error(copy.c_str(), key, err, attempt, lib != nil); compile_done(sh->state, CS_FAILED); return; }
+        if (!fn) { report_compile_error(copy.c_str(), key, err, attempt, lib != nil); compile_done(sh->state, CS_FAILED); g_compiles_in_flight--; return; }
         sh->fn = fn;
+        {
+            std::lock_guard<std::mutex> lk(g_compiled_mu);
+            g_compiled.push_back(sh);
+        }
         compile_done(sh->state, CS_READY);
+        g_compiles_in_flight--;
     }];
 }
 
@@ -428,48 +693,11 @@ static uint64_t stage_state_hash(const uint32_t* regs, uint64_t h, uint32_t texB
     // most lookups gather the same words as the previous one for this stage (the state generation
     // also moves for registers that don't end up here): gather into the spare buffer and compare
     // instead of rehashing. Render thread only.
-    struct Last { uint64_t in = 0, out = 0; uint32_t n = 0, cur = 0; uint32_t buf[2][400]; };
+    struct Last { uint64_t in = 0, out = 0; uint32_t n = 0, cur = 0; uint32_t buf[2][gfx::mtlkey::kStageWords]; };
     static Last last[2];
     Last& L = last[texBase == REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS ? 0 : 1];
     uint32_t* buf = L.buf[L.cur ^ 1];
-    uint32_t n = 0;
-    auto put = [&](uint32_t first, uint32_t count) { memcpy(&buf[n], &regs[first], count * 4); n += count; };
-    put(mmSQ_VTX_SEMANTIC_0, 32);
-    put(mmSPI_VS_OUT_ID_0, 10);
-    put(mmSPI_VS_OUT_CONFIG, 1);
-    put(mmPA_CL_VS_OUT_CNTL, 1);
-    put(mmSPI_PS_IN_CONTROL_0, 2);
-    put(mmSPI_PS_INPUT_CNTL_0, 32);
-    put(REGADDR::SQ_CONFIG, 1);
-    put(mmCB_SHADER_MASK, 1);
-    put(mmCB_SHADER_CONTROL, 1);
-    put(mmDB_SHADER_CONTROL, 1);
-    put(mmSPI_INPUT_Z, 1);
-    put(REGADDR::SX_ALPHA_TEST_CONTROL, 1);
-    put(REGADDR::PA_CL_VTE_CNTL, 1);
-    put(REGADDR::PA_CL_CLIP_CNTL, 1);
-    put(REGADDR::CB_COLOR_CONTROL, 1);
-    put(REGADDR::CB_TARGET_MASK, 1);
-    put(mmCB_COLOR0_INFO, 8);
-    uint32_t cbBase[8];
-    for (int i = 0; i < 8; i++) {
-        cbBase[i] = regs[mmCB_COLOR0_BASE + i] & ~0xFFu;
-        buf[n++] = cbBase[i] != 0;
-    }
-    buf[n++] = regs[REGADDR::DB_DEPTH_CONTROL] & 0x83;
-    // texture types and formats; sampling a bound render target switches to framebuffer fetch
-    for (int t = 0; t < 18; t++) {
-        const uint32_t* w = &regs[texBase + t * 7];
-        buf[n++] = (w[0] & 7) | (w[4] & 0x300);
-        buf[n++] = w[1] & 0x3F00000;
-        uint32_t fb = 0, base = w[2] << 8;
-        if (base)
-            for (int i = 0; i < 8; i++)
-                if (base == cbBase[i]) fb = 1 + i;
-        buf[n++] = fb;
-    }
-    // depth-compare samplers
-    for (int i = 0; i < 18 * 3; i++) buf[n++] = regs[REGADDR::SQ_TEX_SAMPLER_WORD0_0 + i * 3] & 0xF8000000;
+    const uint32_t n = gfx::mtlkey::stage_words(regs, texBase, buf);  // (metal_recipe_keys.h)
     if (L.n == n && L.in == h && !memcmp(L.buf[L.cur], buf, n * 4)) return L.out;
     L.cur ^= 1;
     L.in = h;
@@ -480,13 +708,15 @@ static uint64_t stage_state_hash(const uint32_t* regs, uint64_t h, uint32_t texB
 static Shader* get_shader_uncached(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint64_t fsKey);
 
 static Shader* get_shader(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint64_t fsKey) {
-    // nothing shader-relevant changed since the previous draw: same shader
-    struct Last { uint64_t gen = 0, frame = ~0ull, fsKey = 0; Shader* s = nullptr; };
+    // nothing shader-relevant changed since the previous draw: same shader. The draw sets the
+    // primitive type without a register write (no generation bump); vertex keys read it (points, rects)
+    struct Last { uint64_t gen = 0, frame = ~0ull, fsKey = 0; uint32_t prim = 0; Shader* s = nullptr; };
     static Last last[2];
     Last& L = last[vertex ? 0 : 1];
-    if (L.gen == g_shader_state_gen && L.frame == R.frame && (!vertex || L.fsKey == fsKey)) return L.s;
+    const uint32_t prim = vertex ? regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F : 0;
+    if (L.gen == g_shader_state_gen && L.frame == R.frame && (!vertex || (L.fsKey == fsKey && L.prim == prim))) return L.s;
     Shader* s = get_shader_uncached(regs, vertex, fs, fsKey);
-    L = Last{g_shader_state_gen, R.frame, fsKey, s};
+    L = Last{g_shader_state_gen, R.frame, fsKey, prim, s};
     return s;
 }
 
@@ -497,7 +727,8 @@ static std::vector<Shader*> g_deferred_shaders;
 static void compile_deferred(Shader* s) {
     if (s->state != CS_DEFERRED) return;
     s->state = CS_PENDING;
-    compile_msl(s, s->dec->strBuf_shaderSource->c_str(), s->key);
+    const std::string src = shader_source(s);
+    compile_msl(s, src.c_str(), s->key);
 }
 
 // render thread: start the retry of a failed Metal compile when it is due (see kCompileAttempts).
@@ -506,28 +737,153 @@ static void retry_failed_compile(Shader* s, bool now = false) {
     if (!s || !s->dec || s->state.load(std::memory_order_acquire) != CS_FAILED || !retry_due(s, now)) return;
     LOG("[gfx] retrying shader %016llx compile (attempt %d of %d)", (unsigned long long)s->key, s->attempts + 1, kCompileAttempts);
     s->state = CS_PENDING;
-    compile_msl(s, s->dec->strBuf_shaderSource->c_str(), s->key);
+    const std::string src = shader_source(s);
+    compile_msl(s, src.c_str(), s->key);
 }
 
-static Shader* get_shader_uncached(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint64_t fsKey) {
-    uint32_t addr = regs[vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS] << 8;
-    uint32_t size = regs[(vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS) + 1] << 3;
-    if (!addr || !size) return nullptr;
-    uint64_t key = program_hash(addr, size) ^ (vertex ? 0x1111 : 0x2222);
-    uint64_t base = key;
-    key = stage_state_hash(regs, key, vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS);
-    if (vertex) key ^= fsKey * 31;
-    auto it = g_shaders.find(key);
-    if (it != g_shaders.end()) return it->second;
+// ---------------------------------------------------------------- shader keys
+// Two levels, as the Vulkan renderer's (gfx/vulkan/shaders.cpp; docs/vulkan.md, "Shader keys"), plus
+// what the MSL translation reads beyond the GLSL one:
+// - linkage: the program, the fetch shader (its key has the vertex strides, which choose between
+//   vertex-descriptor and manual fetch) and gfx::gather_shader_linkage; for vertex shaders also the
+//   whole PS input table (VertexOut declares every PS input, written or not), whether rasterization
+//   is enabled (LatteContextRegister::IsRasterizationEnabled) and rect emulation; for pixel shaders
+//   whether the depth buffer is active (the analyzer drops a depth export without it).
+// - variant: per used texture unit its dimension and integer format; for vertex shaders, per export
+//   its semantic id and the PS input it lands in, and streamout strides when it writes streamout; for
+//   pixel shaders, per colour output its target's data type (float4/int4/uint4 outputs) and, per used
+//   unit, the colour target it reads through framebuffer fetch (found as the analyzer finds it) with
+//   that target's data type. Units, exports and colour outputs come from the program's first
+//   translation.
+// Render-target formats of targets the shader doesn't write or read, samplers and units it doesn't
+// sample are not in the key. Shader::key stays the wide key (stage_state_hash) of the state the shader
+// was translated with: recipe files (the user cache, the head start and its template) name shaders by
+// it, and replaying a record maps the wide key it names to the shared shader.
+// TPHD_MTL_SHADER_KEY_VERIFY=1 translates again once per new wide key the narrow key gives an existing
+// shader, and compares the MSL and the binding metadata ("[gfx shader key] VIOLATION").
+struct ProgramUse {
+    bool known = false;
+    uint8_t unitCount = 0;
+    std::array<uint8_t, LATTE_NUM_MAX_TEX_UNITS> units{};
+    uint32_t exports = 0;
+    bool streamout = false;
+    const LatteDecompilerShader* dec = nullptr;  // the first translation: its colour outputs
+    Shader* failed = nullptr;
+};
+namespace { extern bool g_cache_replaying; }  // persistent shader cache (below)
+static std::unordered_map<uint64_t, ProgramUse> g_program_uses;  // linkage key -> use
+static std::unordered_map<uint64_t, Shader*> g_variants;         // narrow key -> shader
+static size_t g_translations = 0;
+static uint64_t g_key_checks = 0, g_key_violations = 0;
+static std::unordered_set<uint64_t> g_verified_wide;
 
-    auto* s = new Shader();
-    s->key = key;
-    g_shaders[key] = s;
-    double t0 = now_ms();
+static bool key_verify() {
+    static const bool on = [] { const char* e = getenv("TPHD_MTL_SHADER_KEY_VERIFY"); return e && *e && strcmp(e, "0"); }();
+    return on;
+}
+
+static uint64_t wide_key(const uint32_t* regs, bool vertex, uint64_t base, uint64_t fsKey) {
+    uint64_t key = stage_state_hash(regs, base, vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS);
+    return vertex ? key ^ fsKey * 31 : key;
+}
+
+static uint64_t linkage_key(const uint32_t* regs, bool vertex, const LatteFetchShader* fs, uint64_t seed) {
+    std::array<uint32_t, gfx::kShaderLinkageWords + 1 + GPU7_PS_MAX_INPUTS + 1> words;
+    size_t n = gfx::gather_shader_linkage(regs, vertex, fs, false, words.data());
+    const auto& lcr = *(const LatteContextRegister*)regs;
+    if (vertex) {
+        n += gfx::gather_ps_input_table(regs, words.data() + n);
+        words[n++] = (lcr.IsRasterizationEnabled() ? 1u : 0u) | (UseRectEmulation(lcr) ? 2u : 0u);
+    } else {
+        words[n++] = LatteMRT::GetActiveDepthBufferMask(lcr) ? 1u : 0u;
+    }
+    return hash_bytes(words.data(), n * 4, seed);
+}
+
+// the colour target a pixel shader's texture unit reads through framebuffer fetch, 255 for none
+// (LatteDecompilerAnalyzer.cpp, "check if textures are used as render targets")
+static uint32_t fetched_target(const LatteContextRegister& lcr, const uint32_t* regs, uint8_t colorMask, uint32_t unit) {
+    const auto& tex = lcr.SQ_TEX_START_PS[unit];
+    const uint32_t physAddr = tex.word2.get_BASE_ADDRESS() << 8;
+    if (!physAddr || tex.word0.get_DIM() != Latte::E_DIM::DIM_2D || tex.word5.get_LAST_LEVEL() != 0) return 255;
+    const auto format = LatteTexture_ReconstructGX2Format(tex.word1, tex.word4);
+    const uint32_t tileMode = (uint32_t)tex.word0.get_TILE_MODE();
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!(colorMask & (1u << i))) continue;
+        if ((regs[mmCB_COLOR0_BASE + i] & 0xFFFFFF00) == physAddr && LatteMRT::GetColorBufferFormat(i, lcr) == format &&
+            ((regs[mmCB_COLOR0_INFO + i] >> 8) & 0xF) == tileMode)
+            return i;
+    }
+    return 255;
+}
+
+static uint64_t variant_key(const uint32_t* regs, bool vertex, const ProgramUse& use, uint64_t linkage) {
+    std::array<uint32_t, 2 * LATTE_NUM_MAX_TEX_UNITS + 32 + 4 + 1> words;
+    size_t n = 0;
+    const uint32_t base = vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+    for (uint32_t i = 0; i < use.unitCount; ++i) {
+        const uint32_t* w = regs + base + use.units[i] * 7;
+        // dimension (sampler type) and NUM_FORMAT_ALL == INT (integer sampler); analyzer.cpp
+        words[n++] = (w[0] & 7) | (((w[4] >> 8) & 3) == 1 ? 8u : 0u);
+    }
+    if (vertex) {
+        // per exported parameter its semantic id and the PS input it lands in (location, flat,
+        // noperspective), as _emitVSOutputs resolves it against the PS input table
+        if (use.exports) {
+            const uint32_t control0 = regs[mmSPI_PS_IN_CONTROL_0];
+            const uint32_t inputs = std::min<uint32_t>(control0 & 0x3F, GPU7_PS_MAX_INPUTS);
+            const uint32_t position = (control0 >> 8) & 1 ? (control0 >> 10) & 0x1F : 0xFFFFFFFFu;
+            for (uint32_t i = 0; i < 32; ++i) {
+                if (!(use.exports & (1u << i))) continue;
+                const uint32_t semantic = (regs[mmSPI_VS_OUT_ID_0 + i / 4] >> (8 * (i % 4))) & 0xFF;
+                uint32_t word = 0x7F000000u | semantic;  // no PS input (the export still names its semantic)
+                for (uint32_t f = 0; f < inputs; ++f) {
+                    if (f == position) continue;
+                    const uint32_t control = regs[mmSPI_PS_INPUT_CNTL_0 + f];
+                    if ((control & 0xFF) != semantic) continue;
+                    word = 0x80000000u | semantic | (f << 8) | (control & (1u << 10) ? 1u << 16 : 0) |
+                           (control & (1u << 12) ? 1u << 17 : 0);
+                    break;
+                }
+                words[n++] = word;
+            }
+        }
+        if (use.streamout)
+            for (uint32_t buffer = 0; buffer < 4; ++buffer) words[n++] = regs[mmVGT_STRMOUT_VTX_STRIDE_0 + buffer * 4];
+    } else {
+        const auto& lcr = *(const LatteContextRegister*)regs;
+        uint32_t types = 0;
+        for (uint32_t i = 0; i < 8; i++)
+            if (use.dec->pixelColorOutputMask & (1u << i)) types |= (uint32_t)GetColorBufferDataType(i, lcr) << (2 * i);
+        words[n++] = types;
+        if (use.unitCount) {
+            const uint8_t mask = LatteMRT::GetActiveColorBufferMask(use.dec, lcr);
+            for (uint32_t i = 0; i < use.unitCount; ++i) {
+                const uint32_t target = fetched_target(lcr, regs, mask, use.units[i]);
+                words[n++] = target == 255 ? 255 : target | (uint32_t)GetColorBufferDataType(target, lcr) << 8;
+            }
+        }
+    }
+    return hash_bytes(words.data(), n * 4, linkage ^ 0xC2B2AE3D27D4EB4Full);
+}
+
+// GX2 program -> MSL (with the upscaling fix); nullptr if the translation failed
+static LatteDecompilerShader* translate_msl(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint32_t addr, uint32_t size,
+                                            uint64_t base) {
     LatteShader_UpdatePSInputs((uint32*)regs);
     LatteDecompilerOptions opt;
-    opt.strictMul = true;  // Cemu's default (accurate shader mul): MUL/MULADD give 0 for 0 * inf, as on the GPU
-    if (!vertex) opt.areaSampledTextures = gfx::area_sample::units_for_pixel_shader(mem::ptr(addr), size);
+    const auto fixes = vertex ? gfx::area_sample::Program{} : gfx::area_sample::pixel_program(mem::ptr(addr), size);
+    opt.areaSampledTextures = fixes.units;
+    opt.emulateSamplerLodBias = true;  // Metal samplers have no LOD bias (gfx/sampler_lod_bias.h)
+    opt.sharpTextTextures = vertex ? 0 : gfx::sharp_text::pixel_units(mem::ptr(addr), size);  // (gfx/sharp_text.h)
+    // the GPU's MUL/MULADD give 0*anything=0 (rsqrt(0)*0 is NaN otherwise: black letter in the Rito
+    // mail sorting game); Cemu's default too. TPHD_STRICT_MUL=0 turns it off for comparisons
+    static const bool strictMul = !getenv("TPHD_STRICT_MUL") || strcmp(getenv("TPHD_STRICT_MUL"), "0");
+    opt.strictMul = strictMul;
+    // pixel colours without NaN / infinity (LatteDecompiler.h): the thunderstorm's flash at sea blacked out
+    // the 3D picture for a few frames (Vulkan's shaders.cpp). TPHD_NAN_GUARD=0: as the shader computes them
+    static const bool nanGuard = !getenv("TPHD_NAN_GUARD") || strcmp(getenv("TPHD_NAN_GUARD"), "0");
+    opt.finiteColorOutputs = nanGuard;
     LatteDecompilerOutput_t out{};
     // Rect lists are drawn as triangles here (build_indices), so a shader first met in one is translated as for
     // triangles: for rects Cemu's Metal decompiler emits an object shader, which these pipelines can't take
@@ -539,34 +895,161 @@ static Shader* get_shader_uncached(const uint32_t* regs, bool vertex, LatteFetch
         LatteDecompiler_DecompileVertexShader(base, (uint32*)regs, mem::ptr(addr), size, fs, opt, &out);
     else
         LatteDecompiler_DecompilePixelShader(base, (uint32*)regs, mem::ptr(addr), size, opt, &out);
-    prim = drawnPrim;
-    if (!out.shader || out.shader->hasError || !out.shader->strBuf_shaderSource) {
-        LOG("[gfx] %s shader %08X failed to translate", vertex ? "vertex" : "pixel", addr);
-        s->state = CS_FAILED;
-        return s;
-    }
-    s->dec = FinishDecompiledShader(out);
+    if (!out.shader || out.shader->hasError || !out.shader->strBuf_shaderSource) return nullptr;
+    LatteDecompilerShader* dec = FinishDecompiledShader(out);
     if (opt.areaSampledTextures) {
-        std::string src = s->dec->strBuf_shaderSource->c_str();
-        if (gfx::area_sample::rewrite(src, opt.areaSampledTextures, true) > 0) {
-            s->dec->strBuf_shaderSource->reset();
-            s->dec->strBuf_shaderSource->add(std::string_view(src));
+        std::string src = dec->strBuf_shaderSource->c_str();
+        if (gfx::area_sample::rewrite(src, fixes, true) > 0) {
+            dec->strBuf_shaderSource->reset();
+            dec->strBuf_shaderSource->add(std::string_view(src));
         } else {
-            LOG("[gfx] pixel shader %08X: area-sampled taps not applied", addr);
+            LOG("[gfx] pixel shader %08X: upscaling fix not applied", addr);
         }
     }
+    if (opt.sharpTextTextures) {
+        std::string src = dec->strBuf_shaderSource->c_str();
+        if (gfx::sharp_text::rewrite(src, opt.sharpTextTextures, true) > 0) {
+            dec->strBuf_shaderSource->reset();
+            dec->strBuf_shaderSource->add(std::string_view(src));
+        } else {
+            LOG("[gfx] pixel shader %08X: sharper text not applied", addr);
+        }
+    }
+    return dec;
+}
+
+// verify mode: the shared shader against a translation under the current registers
+static void verify_key(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint32_t addr, uint32_t size, uint64_t base,
+                       uint64_t wide, const Shader* shared) {
+    if (!shared->dec || !g_verified_wide.insert(wide).second) return;
+    g_key_checks++;
+    LatteDecompilerShader* ref = translate_msl(regs, vertex, fs, addr, size, base);
+    const LatteDecompilerShader* a = shared->dec;
+    const char* why = nullptr;
+    if (!ref) why = "translation failed now";
+    else if (strcmp(ref->strBuf_shaderSource->c_str(), a->strBuf_shaderSource->c_str())) why = "MSL differs";
+    else if (memcmp(&ref->resourceMapping, &a->resourceMapping, sizeof a->resourceMapping)) why = "resource mapping differs";
+    else if (memcmp(ref->textureRenderTargetIndex, a->textureRenderTargetIndex, sizeof a->textureRenderTargetIndex) ||
+             memcmp(ref->textureUnitDim, a->textureUnitDim, sizeof a->textureUnitDim) ||
+             memcmp(ref->textureIsIntegerFormat, a->textureIsIntegerFormat, sizeof a->textureIsIntegerFormat) ||
+             memcmp(ref->textureUsesDepthCompare, a->textureUsesDepthCompare, sizeof a->textureUsesDepthCompare) ||
+             memcmp(ref->textureUnitSamplerAssignment, a->textureUnitSamplerAssignment, sizeof a->textureUnitSamplerAssignment) ||
+             ref->textureUnitListCount != a->textureUnitListCount ||
+             memcmp(ref->textureUnitList, a->textureUnitList, sizeof a->textureUnitList))
+        why = "texture metadata differs";
+    else if (ref->pixelColorOutputMask != a->pixelColorOutputMask || ref->depthMask != a->depthMask ||
+             ref->outputParameterMask != a->outputParameterMask)
+        why = "output metadata differs";
+    else {
+        const auto &u = ref->uniform, &v = a->uniform;
+        if (u.loc_remapped != v.loc_remapped || u.loc_uniformRegister != v.loc_uniformRegister ||
+            u.count_uniformRegister != v.count_uniformRegister || u.loc_windowSpaceToClipSpaceTransform != v.loc_windowSpaceToClipSpaceTransform ||
+            u.loc_alphaTestRef != v.loc_alphaTestRef || u.loc_pointSize != v.loc_pointSize || u.loc_fragCoordScale != v.loc_fragCoordScale ||
+            memcmp(u.loc_framebufferFetchSize, v.loc_framebufferFetchSize, sizeof u.loc_framebufferFetchSize) ||
+            u.uniformRangeSize != v.uniformRangeSize || u.list_ufTexRescale.size() != v.list_ufTexRescale.size() ||
+            ref->list_remappedUniformEntries_register.size() != a->list_remappedUniformEntries_register.size() ||
+            ref->list_remappedUniformEntries_bufferGroups.size() != a->list_remappedUniformEntries_bufferGroups.size())
+            why = "uniform layout differs";
+    }
+    if (why) {
+        g_key_violations++;
+        LOG("[gfx shader key] VIOLATION %s %08X wide %016llx (shared from %016llx): %s", vertex ? "vs" : "ps", addr,
+            (unsigned long long)wide, (unsigned long long)shared->key, why);
+    }
+    if (ref) {
+        delete ref->strBuf_shaderSource;
+        delete ref;
+    }
+}
+
+// the variant of a depth-writing pixel shader without its depth output (Shader::noDepth), or nullptr. Made
+// while the translation's text is still there; compiled on first use (compile_deferred).
+static Shader* make_no_depth_variant(const Shader* s) {
+    if (!s->dec || !s->dec->depthMask || !s->dec->strBuf_shaderSource) return nullptr;
+    std::string src = s->dec->strBuf_shaderSource->c_str();
+    if (!gfx::msl_depth::strip_depth_output(src)) {
+        LOG("[gfx] pixel shader %016llx: depth output not found in its MSL; pipelines without a depth buffer stay unbuilt",
+            (unsigned long long)s->key);
+        return nullptr;
+    }
+    auto* v = new Shader();
+    v->key = s->key;
+    v->kind = s->kind;
+    v->gatherUnits = s->gatherUnits;
+    v->dec = new LatteDecompilerShader(*s->dec);  // bindings and outputs as translated (no owned pointers but the text)
+    v->dec->depthMask = false;
+    v->dec->strBuf_shaderSource = new StringBuf((uint32)src.size() + 1);
+    v->dec->strBuf_shaderSource->add(std::string_view(src));
+    v->state = CS_DEFERRED;
+    pack_source(v);
+    return v;
+}
+
+static Shader* get_shader_uncached(const uint32_t* regs, bool vertex, LatteFetchShader* fs, uint64_t fsKey) {
+    uint32_t addr = regs[vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS] << 8;
+    uint32_t size = regs[(vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS) + 1] << 3;
+    if (!addr || !size) return nullptr;
+    const uint64_t base = program_hash(addr, size) ^ (vertex ? 0x1111 : 0x2222);
+    // the old, wide keys (TPHD_MTL_WIDE_SHADER_KEYS=1): one translation per wide key, for comparisons
+    static const bool wideKeys = getenv("TPHD_MTL_WIDE_SHADER_KEYS") && strcmp(getenv("TPHD_MTL_WIDE_SHADER_KEYS"), "0");
+    const uint64_t linkage = wideKeys ? wide_key(regs, vertex, base, fsKey)
+                                      : linkage_key(regs, vertex, fs, base ^ (vertex ? fsKey * 31 : 0));
+    ProgramUse& use = g_program_uses[linkage];
+    // replayed records name shaders by their wide key: map it to the shader this state shares
+    auto alias = [&](Shader* s) {
+        if (!g_cache_replaying && !key_verify()) return s;
+        const uint64_t wide = wide_key(regs, vertex, base, fsKey);
+        if (g_shaders.emplace(wide, s).second && key_verify() && s->key != wide) verify_key(regs, vertex, fs, addr, size, base, wide, s);
+        return s;
+    };
+    if (use.failed) return alias(use.failed);
+    if (use.known) {
+        auto it = g_variants.find(wideKeys ? linkage : variant_key(regs, vertex, use, linkage));
+        if (it != g_variants.end()) return alias(it->second);
+    }
+
+    auto* s = new Shader();
+    s->kind = gfx::program_kind(mem::ptr(addr), size, vertex);
+    s->key = wide_key(regs, vertex, base, fsKey);
+    g_shaders.emplace(s->key, s);
+    g_translations++;
+    render_objects::set_shaders(g_translations);  // crash logs, performance report
+    double t0 = now_ms();
+    s->dec = translate_msl(regs, vertex, fs, addr, size, base);
+    if (!s->dec) {
+        LOG("[gfx] %s shader %08X failed to translate", vertex ? "vertex" : "pixel", addr);
+        s->state = CS_FAILED;
+        use.failed = s;  // per linkage: the variant words need the program's analysis
+        return s;
+    }
+    if (!vertex) s->gatherUnits = gfx::area_sample::gathered_units(s->dec->strBuf_shaderSource->c_str(), true);
+    if (!vertex) s->noDepth = make_no_depth_variant(s);
+    if (!use.known) {
+        const auto& dec = *s->dec;
+        use.unitCount = (uint8_t)std::clamp((int)dec.textureUnitListCount, 0, (int)LATTE_NUM_MAX_TEX_UNITS);
+        for (uint32_t i = 0; i < use.unitCount; ++i) use.units[i] = std::min<uint8_t>(dec.textureUnitList[i], LATTE_NUM_MAX_TEX_UNITS - 1);
+        use.exports = vertex ? dec.outputParameterMask : 0;
+        use.streamout = vertex && dec.hasStreamoutBufferWrite;
+        use.dec = s->dec;
+        use.known = true;
+    }
+    g_variants.emplace(wideKeys ? linkage : variant_key(regs, vertex, use, linkage), s);
     cache_record_shader(regs, vertex);
     double t1 = now_ms();
     g_t_decompile += t1 - t0;
+    const uint64_t key = s->key;
     if (getenv("TPHD_DUMP_SHADERS")) {
         mkdir("shaders", 0755);
         char name[96];
         snprintf(name, sizeof name, "shaders/%s_%08X_%016llx.metal", vertex ? "vs" : "ps", addr, (unsigned long long)key);
         if (FILE* f = fopen(name, "w")) { fputs(s->dec->strBuf_shaderSource->c_str(), f); fclose(f); }
     }
-    if (g_defer_compiles) {
+    if (shaderlib_take(s)) {
+        // ready from the packaged library
+    } else if (g_defer_compiles) {
         s->state = CS_DEFERRED;  // cache replay: compile on first use or gradually in the background
         g_deferred_shaders.push_back(s);
+        pack_source(s);
     } else {
         compile_msl(s, s->dec->strBuf_shaderSource->c_str(), key);
     }
@@ -633,29 +1116,51 @@ struct Pipeline {
 };
 static std::unordered_map<uint64_t, Pipeline*> g_pipelines;
 
-// Draws whose shaders or pipeline are still compiling used to be skipped, which makes objects blink
-// for a few frames after entering a new area. Instead wait for the compile, up to a per-frame budget
-// (TPHD_COMPILE_WAIT_MS, default 25; the game's frame is 33 ms and the GPU needs ~4 ms of it).
+// Ambient-occlusion quirks, switchable in game (Graphics menu, O cycles; TPHD_AO_MODE=0..2 sets the start):
+//   0 = as the hardware renders it
+//   1 = centre depth sampled bilinear (removes the every-third-row lines)
+//   2 = 1 + noise tiled per 960x540 pixel instead of per 640x360 pixel (removes the remaining
+//       uneven noise bands the game's blur can't average out)
+static std::atomic<int> g_ao_mode{[] {
+    if (const char* e = getenv("TPHD_AO_MODE")) return atoi(e) % 3;
+    return getenv("TPHD_NO_AO_QUIRK") ? 0 : 2;
+}()};
+int ao_mode() { return g_ao_mode.load(std::memory_order_relaxed); }
+void set_ao_mode(int m) { g_ao_mode = m % 3; LOG("[gfx] ambient occlusion mode %d", m % 3); }
+
+// Settings > Graphics > Shader compile (background_shaders.h).
+// Off (default): draws whose shaders or pipeline are still compiling used to be skipped, which makes
+// objects blink for a few frames after entering a new area. Instead wait for the compile, up to a
+// per-frame budget (TPHD_COMPILE_WAIT_MS, default 25; the game's frame is 33 ms and the GPU needs ~4 ms
+// of it; a large value makes every draw wait). Skipping is only harmless for targets the game redraws
+// every frame. A draw into a target that is new or wasn't drawn in the previous frame may be the only
+// one its result gets (a buffer rendered once, at a load or after a photo, or a pass's first frame),
+// and a skipped one would leave that result missing for as long as the game keeps using it (issue #47:
+// the light buffer sampled before its first render, black shadows for the session; the Picto Box
+// colour-grading volume). Those draws wait for their compile without the budget.
+// Fast: the shared classification and budget (bgshaders::classify, TPHD_BG_SHADER_WAIT_MS), as on
+// Vulkan; draws it keeps exact wait without a budget.
 // Pipelines built ahead of use (cache replay, head start) never wait.
-// Skipping is only harmless for targets the game redraws every frame. A draw into a target that is
-// new or wasn't drawn in the previous frame may be the only one its result gets (a buffer rendered
-// once, at a load or after a photo, or a pass's first frame), and a skipped one would leave that
-// result missing for as long as the game keeps using it (issue #47: the light buffer sampled before
-// its first render, black shadows for the session; the Picto Box colour-grading volume). Those draws
-// wait for their compile without the budget, like the Vulkan renderer does for every draw.
 static bool g_building_ahead = false;
-static bool g_draw_must_run = false;  // the current draw writes a target that isn't redrawn every frame
-static std::unordered_map<uint32_t, uint64_t> g_target_drawn;  // render target address -> frame of its last draw
+static bool g_draw_must_run = false;  // the current draw waits for its compile without a budget
+static std::unordered_map<uint32_t, gfx::TargetDrawHistory> g_target_drawn;  // Off: redrawn every frame?
+static bgshaders::Verdict g_draw_verdict = bgshaders::kOff;  // ... and why (counted once a draw)
+static bool g_draw_counted = false;
 static uint64_t g_must_run_waits = 0;
 static double g_must_run_wait_ms = 0;
+// every wait for a compile (budgeted and must-run) and the budgeted ones that ran out (the draw is skipped)
+static uint64_t g_compile_waits = 0, g_compile_wait_timeouts = 0;
+static double g_compile_wait_ms = 0;
 static bool wait_compiled(const std::atomic<int>& st) {
     static const double budgetMs = getenv("TPHD_COMPILE_WAIT_MS") ? atof(getenv("TPHD_COMPILE_WAIT_MS")) : 25.0;
     if (g_building_ahead) return st.load(std::memory_order_acquire) == CS_READY;
     static uint64_t frame = ~0ull;
-    static double spent = 0;
+    static double spent = 0;  // Off: the frame's waits
     if (frame != R.frame) { frame = R.frame; spent = 0; }
     if (st.load(std::memory_order_acquire) != CS_PENDING) return st.load(std::memory_order_acquire) == CS_READY;
+    const bool fast = bgshaders::enabled();
     if (g_draw_must_run) {
+        if (fast && !g_draw_counted) { g_draw_counted = true; bgshaders::exact(g_draw_verdict); }
         double t0 = now_ms();
         {
             std::unique_lock<std::mutex> lk(g_compile_mu);
@@ -665,19 +1170,42 @@ static bool wait_compiled(const std::atomic<int>& st) {
         spent += dt;
         g_must_run_waits++;
         g_must_run_wait_ms += dt;
+        g_compile_waits++;
+        g_compile_wait_ms += dt;
         static int logged = 0;
         if (dt >= 30 && logged++ < 50)
-            LOG("[gfx] frame %llu: waited %.0f ms for a compile (draw into a target not redrawn every frame)", (unsigned long long)R.frame, dt);
+            LOG("[gfx] frame %llu: waited %.0f ms for a compile (%s)", (unsigned long long)R.frame, dt,
+                fast ? bgshaders::verdict_name(g_draw_verdict) : "draw into a target not redrawn every frame");
         return st.load(std::memory_order_acquire) == CS_READY;
     }
-    if (spent >= budgetMs) return false;
+    if (!fast) {  // Off: the frame's budget, then the draw is skipped
+        if (spent >= budgetMs) { g_compile_wait_timeouts++; return false; }
+        double t0 = now_ms();
+        {
+            std::unique_lock<std::mutex> lk(g_compile_mu);
+            g_compile_cv.wait_for(lk, std::chrono::duration<double, std::milli>(budgetMs - spent),
+                                  [&] { return st.load(std::memory_order_acquire) != CS_PENDING; });
+        }
+        const double dt = now_ms() - t0;
+        spent += dt;
+        g_compile_waits++;
+        g_compile_wait_ms += dt;
+        if (st.load(std::memory_order_acquire) == CS_PENDING) g_compile_wait_timeouts++;
+        return st.load(std::memory_order_acquire) == CS_READY;
+    }
+    const uint64_t left = bgshaders::budget_left_ns(R.frame);
     double t0 = now_ms();
-    {
+    if (left) {
         std::unique_lock<std::mutex> lk(g_compile_mu);
-        g_compile_cv.wait_for(lk, std::chrono::duration<double, std::milli>(budgetMs - spent),
+        g_compile_cv.wait_for(lk, std::chrono::nanoseconds(left),
                               [&] { return st.load(std::memory_order_acquire) != CS_PENDING; });
     }
-    spent += now_ms() - t0;
+    const double dt = now_ms() - t0;
+    const bool ranOut = st.load(std::memory_order_acquire) == CS_PENDING;
+    bgshaders::spent(R.frame, uint64_t(dt * 1e6), ranOut);
+    g_compile_waits++;
+    g_compile_wait_ms += dt;
+    if (ranOut) g_compile_wait_timeouts++;
     return st.load(std::memory_order_acquire) == CS_READY;
 }
 
@@ -689,7 +1217,17 @@ struct TargetFormats {
 static void cache_record_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, uint64_t fsKey, const TargetFormats& t);
 
 static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, LatteFetchShader* fs,
-                                               uint64_t fsKey, const TargetFormats& tf) {
+                                               uint64_t fsKey, const TargetFormats& tf, unsigned backdropCoverage = 0) {
+    // no depth attachment: a pixel shader that writes depth goes in without its depth output. Metal refuses
+    // the pipeline otherwise and then also every other pipeline of that fragment function, depth attachment
+    // or not, for the rest of the session (gfx/msl_depth_output.h)
+    if (!tf.depth && ps->noDepth) {
+        ps = ps->noDepth;
+        retry_failed_compile(ps, g_draw_must_run);
+        if (ps->state == CS_FAILED) return nil;
+        compile_deferred(ps);
+        if (!wait_compiled(ps->state)) return nil;
+    }
     FormatInfo cfmt[8], dfmt;
     for (int i = 0; i < 8; i++)
         if (tf.color[i]) cfmt[i] = format_info(tf.color[i], false);
@@ -706,6 +1244,7 @@ static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs,
     h = hash_regs(regs, REGADDR::CB_BLEND0_CONTROL, 8, h);
     h = hash_regs(regs, REGADDR::CB_COLOR_CONTROL, 1, h);
     h = hash_regs(regs, REGADDR::CB_TARGET_MASK, 1, h);
+    if (backdropCoverage) h = hash_bytes(&backdropCoverage, sizeof backdropCoverage, h);
     auto it = g_pipelines.find(h);
     Pipeline* pl;
     if (it != g_pipelines.end()) {
@@ -718,7 +1257,17 @@ static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs,
     } else {
         pl = new Pipeline();
         g_pipelines[h] = pl;
-        cache_record_pipeline(regs, vs, ps, fsKey, tf);
+        render_objects::set_pipelines(g_pipelines.size());
+        if (!backdropCoverage) cache_record_pipeline(regs, vs, ps, fsKey, tf);
+        pipeline_groups::note_created();
+        // the setup's model sweep, record only (TPHD_DSWEEP_RECORD_ONLY=1): the recipe is appended, the pipeline never
+        // built; its draws are left out (nobody sees the hidden sweep)
+        static const bool recordOnly = [] { const char* e = getenv("TPHD_DSWEEP_RECORD_ONLY"); return e && *e == '1'; }();
+        if (recordOnly && !g_cache_replaying) {
+            pl->attempts = kCompileAttempts;
+            pl->status = CS_FAILED;
+            return nil;
+        }
     }
     const int attempt = ++pl->attempts;
     const bool injectFailure = attempt <= g_test_fail_compiles;
@@ -788,6 +1337,8 @@ static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs,
             }
         }
     }
+    if (backdropCoverage)
+        gamepad_capture_coverage(d.colorAttachments[0], backdropCoverage == 2);
     if (tf.depth) {
         d.depthAttachmentPixelFormat = dfmt.pixel;
         if (dfmt.stencil) d.stencilAttachmentPixelFormat = dfmt.pixel;
@@ -803,11 +1354,11 @@ static id<MTLRenderPipelineState> get_pipeline(const uint32_t* regs, Shader* vs,
     }
     g_compiles_in_flight++;
     [R.device newRenderPipelineStateWithDescriptor:d completionHandler:^(id<MTLRenderPipelineState> p, NSError* err) {
-        g_compiles_in_flight--;
         if (injectFailure) p = nil;
         if (!p) pipelineFailed(err);
         pl->state = p;
         compile_done(pl->status, p ? CS_READY : CS_FAILED);
+        g_compiles_in_flight--;
     }];
     return wait_compiled(pl->status) ? pl->state : nil;
 }
@@ -906,6 +1457,7 @@ static id<MTLSamplerState> get_sampler(const uint32_t* w, bool allowAniso = fals
         d.maxAnisotropy = 16;
     d.lodMinClamp = w1.get_MIN_LOD() / 64.0f;
     d.lodMaxClamp = w1.get_MAX_LOD() / 64.0f;
+    // no LOD bias here: Metal samplers can't apply it, the shader adds it (gfx/sampler_lod_bias.h)
     uint32_t border = (uint32_t)w0.get_BORDER_COLOR_TYPE();
     d.borderColor = border == 1 ? MTLSamplerBorderColorOpaqueBlack : border == 2 ? MTLSamplerBorderColorOpaqueWhite
                                                                                   : MTLSamplerBorderColorTransparentBlack;
@@ -996,14 +1548,93 @@ static id<MTLTexture> texture_view(Surface* s, MTLTextureType type, uint32_t wor
 static const bool g_snapshot = getenv("TPHD_SNAPSHOT") != nullptr;
 
 // ---------------------------------------------------------------- per-stage resources
+// enhancement, toggled in game (Graphics menu or M; TPHD_AO_HIRES=0 starts with it off): the game
+// downsamples depth to 640x360 (PS 3BB9DE00) and computes ambient occlusion from it at 960x540
+// (PS 44BDFD00). The size mismatch is what leaves lines in shadowed grass. With this on, the
+// downsample is drawn a second time into a private 960x540 copy and the occlusion pass reads that
+// copy, one depth texel per pixel. Every other reader keeps the game's 640x360 buffer.
+static std::atomic<bool> g_ao_hires{[] { const char* e = getenv("TPHD_AO_HIRES"); return !e || atoi(e) != 0; }()};
+bool ao_hires_enabled() { return g_ao_hires.load(std::memory_order_relaxed); }
+void set_ao_hires(bool v) { g_ao_hires = v; LOG("[gfx] full-size occlusion depth %s", v ? "on" : "off"); }
+static bool g_hires_redraw = false;          // inside the second draw of the downsample
+static uint32_t g_hires_src = 0;             // guest address of the game's 640x360 buffer
+static uint64_t g_hires_frame = ~0ull;       // frame the private copy was last drawn
+static Surface g_hires_color, g_hires_depth;
+
+static Surface* hires_surface(Surface& dst, const Surface* like) {
+    uint32_t w = like->width * 3 / 2, h = like->height * 3 / 2;
+    // texture: 1.5x the game's buffer as allocated (which may already be scaled for the internal resolution;
+    // Full-size torchlight doubles the depth copy, target_scale, and the private copy keeps the AO pass's size)
+    const uint32_t light = like->sizeClaim.size == gfx::TargetSize::Light && render::full_light() ? 2 : 1;
+    uint32_t pw = (uint32_t)like->tex.width * 3 / (2 * light), ph = (uint32_t)like->tex.height * 3 / (2 * light);
+    if (!dst.tex || dst.width != w || dst.height != h || dst.tex.width != pw || dst.tex.height != ph ||
+        dst.fmt.pixel != like->fmt.pixel) {
+        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:like->fmt.pixel width:pw height:ph
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        d.storageMode = MTLStorageModePrivate;
+        dst = *like;
+        dst.mipChain.reset();
+        dst.tex = [R.device newTextureWithDescriptor:d];
+        dst.addr = 0;  // private: never found by address lookups
+        dst.width = w;
+        dst.height = h;
+        dst.slices = 1;
+        dst.mips = 1;
+        dst.sx = (float)pw / w;
+        dst.sy = (float)ph / h;
+        // private textures start with undefined contents and every pass on them loads: clear once
+        // (colour 0, depth 1) so nothing the redraw doesn't cover reads leftover GPU memory
+        end_encoder();
+        MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (dst.fmt.depth) {
+            rp.depthAttachment.texture = dst.tex;
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.clearDepth = 1.0;
+            rp.depthAttachment.storeAction = MTLStoreActionStore;
+            if (dst.fmt.stencil) {
+                rp.stencilAttachment.texture = dst.tex;
+                rp.stencilAttachment.loadAction = MTLLoadActionClear;
+                rp.stencilAttachment.clearStencil = 0;
+                rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
+        } else {
+            rp.colorAttachments[0].texture = dst.tex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
+        [[command_buffer() renderCommandEncoderWithDescriptor:rp] endEncoding];
+    }
+    return &dst;
+}
 
 // pixels of the current render target per guest pixel (viewport/scissor/fragment-coordinate scale)
 static float g_target_kx = 1.0f, g_target_ky = 1.0f;
 
-static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Shader* sh, bool vertex, Surface* const* colors) {
+static inline void bind_buffer(id<MTLRenderCommandEncoder> encoder, bool vertex, id<MTLBuffer> buffer,
+                               NSUInteger offset, NSUInteger index, MetalDrawBindings* record) {
+    if (vertex) [encoder setVertexBuffer:buffer offset:offset atIndex:index];
+    else [encoder setFragmentBuffer:buffer offset:offset atIndex:index];
+    if (record) record->buffer(vertex,buffer,offset,index);
+}
+static inline void bind_bytes(id<MTLRenderCommandEncoder> encoder, bool vertex, const void* bytes,
+                              NSUInteger length, NSUInteger index, MetalDrawBindings* record) {
+    if (vertex) [encoder setVertexBytes:bytes length:length atIndex:index];
+    else [encoder setFragmentBytes:bytes length:length atIndex:index];
+    if (record) record->bytes(vertex,bytes,length,index);
+}
+static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Shader* sh, bool vertex, Surface* const* colors, MetalDrawBindings* record = nullptr) {
     LatteDecompilerShader* dec = sh->dec;
     float texScale[18][2];
     for (auto& t : texScale) t[0] = t[1] = 1.0f;
+    // hand-drawn mip levels (artistic_mips.h): the units sampling such a texture, and what their bias gets at the
+    // target's internal resolution
+    bool artistic[18] = {};
+    float artisticBias = 0.0f;
+    for (int i = 0; i < 8; i++)
+        if (colors && colors[i]) { artisticBias = gfx::artistic_mips::resolution_bias(colors[i]->sx, colors[i]->sy); break; }
+    uint32_t texGuest[18][2] = {};  // guest size per unit, for the half-size light buffer's grid
     auto& rm = dec->resourceMapping;
     uint32_t texBase = vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
     uint32_t samplerBase = vertex ? SAMPLER_BASE_INDEX_VERTEX : SAMPLER_BASE_INDEX_PIXEL;
@@ -1019,8 +1650,18 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
         MTLTextureType type = texture_type_for_dim(dec->textureUnitDim[unit]);
         const uint32_t* tw = &regs[texBase + unit * 7];
         Surface* s = sampled_texture(tw, dec->textureUsesDepthCompare[unit]);
+        // the point-light passes read the buffer's depth copy on unit 0: they claim the buffer's size for it,
+        // which it gets from the next time it is drawn (target_scale)
+        if (!vertex && sh->kind == gfx::ProgramKind::PointLight && unit == 0 && s && s->gpuWritten)
+            s->sizeClaim.request(gfx::size_request(sh->kind), R.frame);
+        if (!vertex && s && g_hires_src && s->addr == g_hires_src && g_hires_frame == R.frame && ao_hires_enabled() &&
+            sh->kind == gfx::ProgramKind::OcclusionPixel)
+            s = &g_hires_color;
         id<MTLTexture> tex = s && s->tex ? texture_view(s, type, tw[4]) : nil;
-        if (s && unit < 18) { texScale[unit][0] = s->sx; texScale[unit][1] = s->sy; }
+        if (s && unit < 18) {
+            texScale[unit][0] = s->sx; texScale[unit][1] = s->sy;
+            texGuest[unit][0] = s->width; texGuest[unit][1] = s->height;
+        }
         uint32_t samplerIdx = dec->textureUnitSamplerAssignment[unit];
         DLOG("[draw]   %s tex%u %08X %ux%u fmt %X gpu=%d view=%d smp %08X %08X %08X", vertex ? "VS" : "PS", unit, tw[2] << 8,
              s ? s->width : 0, s ? s->height : 0, s ? s->format : 0, s ? s->gpuWritten : -1, tex != nil,
@@ -1029,9 +1670,30 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
              regs[REGADDR::SQ_TEX_SAMPLER_WORD0_0 + (samplerIdx + samplerBase) * 3 + 2]);
         if (!tex) tex = null_texture(type);
         const uint32_t* sw = &regs[REGADDR::SQ_TEX_SAMPLER_WORD0_0 + (samplerIdx + samplerBase) * 3];
-        const bool asset = s && !s->gpuWritten && s->mips > 1;
-        if (asset && unit < 18) lodBias[unit] = bias;
-        id<MTLSamplerState> smp = get_sampler(sw, asset);
+        // quirk: the ambient-occlusion pass (PS 44BDFD00) point-samples its centre depth from a 640x360
+        // buffer while drawing 960x540; every third row lands half a texel off and shows as screen-fixed
+        // lines on sloped ground in shadow. Bilinear for that one fetch matches its neighbour fetches.
+        uint32_t patched[3];
+        if (ao_mode() >= 1 && !vertex && unit == 0 && sh->kind == gfx::ProgramKind::OcclusionPixel) {
+            memcpy(patched, sw, sizeof patched);
+            patched[0] = (patched[0] & ~0x7E00u) | (1u << 9) | (1u << 12);  // XY mag/min filter: bilinear
+            sw = patched;
+        }
+        // (hand-drawn mip levels: no forced anisotropy, artistic_mips.h)
+        id<MTLSamplerState> smp = get_sampler(sw, s && !s->gpuWritten && s->mips > 1 && !s->artisticMips);
+        if (unit < 18) artistic[unit] = s && s->artisticMips;
+        // TPHD_LOD_BIAS_LOG=1: each distinct texture/sampler pair with a LOD bias, once (gfx/sampler_lod_bias.h)
+        static const bool logBias = getenv("TPHD_LOD_BIAS_LOG") != nullptr;
+        if (logBias && gfx::sampler_lod_bias::raw(sw[1]) != 0) {
+            static std::unordered_set<uint64_t> seen;
+            const uint32_t pgm = regs[vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS] << 8;
+            const uint32_t seenKey[5] = {pgm, (uint32_t)unit, sw[0], sw[1], tw[2]};
+            if (seen.insert(hash_bytes(seenKey, sizeof seenKey)).second)
+                LOG("[lod bias] %s %08X tex%u %08X %ux%u fmt %X mips %u smp %08X %08X bias %+.4f%s", vertex ? "VS" : "PS", pgm, unit,
+                    tw[2] << 8, s ? s->width : 0, s ? s->height : 0, s ? s->format : 0, s ? s->mips : 0, sw[0], sw[1],
+                    gfx::sampler_lod_bias::levels(sw[1]),
+                    dec->uniform.loc_texLodBias[unit] >= 0 ? "" : " (not applied: no filtered sample with a level of detail)");
+        }
         if (vertex) {
             [enc setVertexTexture:tex atIndex:binding];
             [enc setVertexSamplerState:smp atIndex:binding];
@@ -1039,6 +1701,7 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
             [enc setFragmentTexture:tex atIndex:binding];
             [enc setFragmentSamplerState:smp atIndex:binding];
         }
+        if (record) { record->texture(vertex,tex,binding); record->sampler(vertex,smp,binding); }
     }
     if (sh->lodBias) [enc setFragmentBytes:lodBias length:sizeof lodBias atIndex:kLodBiasBuffer];
 
@@ -1069,8 +1732,26 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
             for (auto& g : dec->list_remappedUniformEntries_bufferGroups) {
                 uint32_t addr = regs[blockBase + g.kcacheBankIdOffset / 4];
                 if (!addr) continue;
-                for (auto& e : g.entries) memcpy(dst + e.mappedIndexOffset, mem::ptr(addr + e.indexOffset), 16);
+                // a block of a display list: its bytes as submitted (gx2/submitted_uniforms.h);
+                // entries past the block's end still read guest memory, as before
+                const uint32_t blockSize = std::min<uint32_t>(regs[blockBase + g.kcacheBankIdOffset / 4 + 1] + 1, 0x10000);
+                const uint8_t* submitted = gx2::submitted_uniform_block(addr, blockSize);
+                for (auto& e : g.entries)
+                    memcpy(dst + e.mappedIndexOffset,
+                           submitted && e.indexOffset + 16 <= blockSize ? submitted + e.indexOffset : mem::ptr(addr + e.indexOffset), 16);
             }
+            // Apply once before the Gaussian/mip chain, preserving the game's threshold and haze.
+            if (!vertex && (regs[mmSQ_PGM_START_PS] << 8) == 0x44F91200)
+                render::scale_bloom_uniforms(dst, buf.size() - dec->uniform.loc_remapped);
+            // AO mode 2: the occlusion pass's VS (44BDF900) scales its noise coordinates by remapped[0].w
+            // for a 640x360 grid; the pass draws 960x540, so tile the 4x4 noise per output pixel instead
+            if (vertex && ao_mode() == 2 && sh->kind == gfx::ProgramKind::OcclusionVertex)
+                ((float*)dst)[3] *= 1.5f;
+            // the half-size light buffer's grid on an upscaled buffer (gfx/area_sample.h)
+            for (uint32_t unit = 0; !vertex && unit < 18; unit++)
+                if (sh->gatherUnits >> unit & 1)
+                    gfx::area_sample::scale_gather_grid((float*)dst, (buf.size() - dec->uniform.loc_remapped) / 16, texGuest[unit][0],
+                                                        texGuest[unit][1], texScale[unit][0], texScale[unit][1]);
         }
         if (dec->uniform.loc_uniformRegister >= 0)
             memcpy(at(dec->uniform.loc_uniformRegister), &regs[aluBase], dec->uniform.count_uniformRegister * 16);
@@ -1092,6 +1773,31 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
             at(e.uniformLocation)[0] = ok ? texScale[e.texUnit][0] : 1.0f;
             at(e.uniformLocation)[1] = ok ? texScale[e.texUnit][1] : 1.0f;
         }
+        // the sampler's LOD bias, which Metal samplers can't apply (gfx/sampler_lod_bias.h)
+        for (int t = 0; t < 18; t++) {
+            if (dec->uniform.loc_texLodBias[t] < 0) continue;
+            const uint32_t samplerIdx = dec->textureUnitSamplerAssignment[t];
+            const bool add = gfx::sampler_lod_bias::mode() == gfx::sampler_lod_bias::Mode::Shader && samplerIdx < 18;
+            *at(dec->uniform.loc_texLodBias[t]) =
+                (add ? gfx::sampler_lod_bias::host(regs[REGADDR::SQ_TEX_SAMPLER_WORD0_0 + (samplerIdx + samplerBase) * 3 + 1]) : 0.0f) +
+                (artistic[t] ? artisticBias : 0.0f);
+        }
+        // sharper text: the target's scale for a glyph sheet (gfx/sharp_text.h)
+        for (int t = 0; !vertex && t < 18; t++) {
+            if (dec->uniform.loc_texSharp[t] < 0) continue;
+            const uint32_t* tw = &regs[REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + t * 7];
+            const bool sheet = gfx::sharp_text::glyph_sheet(tw);
+            const float gain = gfx::sharp_text::gain(render::sharp_text(), sheet, g_target_kx, g_target_ky);
+            *at(dec->uniform.loc_texSharp[t]) = gain;
+            static const bool logText = getenv("TPHD_SHARP_TEXT_LOG") != nullptr;
+            if (logText) {
+                static std::unordered_set<uint64_t> seen;
+                const uint32_t key[4] = {regs[mmSQ_PGM_START_PS], tw[2], tw[4], (uint32_t)(gain * 64.0f)};
+                if (seen.insert(hash_bytes(key, sizeof key)).second)
+                    LOG("[sharp text] PS %08X tex%d %08X fmt %02X dim %u sel %03X: %s, gain %.2f", regs[mmSQ_PGM_START_PS] << 8, t,
+                        tw[2] << 8, tw[1] >> 26, tw[0] & 7, (tw[4] >> 16) & 0xFFF, sheet ? "glyph sheet" : "not a glyph sheet", gain);
+            }
+        }
         for (int t = 0; t < 18; t++) {
             if (dec->uniform.loc_framebufferFetchSize[t] < 0) continue;
             sint32* sz = (sint32*)at(dec->uniform.loc_framebufferFetchSize[t]);
@@ -1099,12 +1805,10 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
             sz[1] = (regs[REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS + t * 7 + 1] & 0x1FFF) + 1;
         }
         if (buf.size() <= 4096) {
-            if (vertex) [enc setVertexBytes:buf.data() length:buf.size() atIndex:rm.uniformVarsBufferBindingPoint];
-            else [enc setFragmentBytes:buf.data() length:buf.size() atIndex:rm.uniformVarsBufferBindingPoint];
+            bind_bytes(enc,vertex,buf.data(),buf.size(),rm.uniformVarsBufferBindingPoint,record);
         } else {
             Upload u = upload(buf.data(), (uint32_t)buf.size());
-            if (vertex) [enc setVertexBuffer:u.buf offset:u.offset atIndex:rm.uniformVarsBufferBindingPoint];
-            else [enc setFragmentBuffer:u.buf offset:u.offset atIndex:rm.uniformVarsBufferBindingPoint];
+            bind_buffer(enc,vertex,u.buf,u.offset,rm.uniformVarsBufferBindingPoint,record);
         }
     }
 
@@ -1119,13 +1823,19 @@ static void bind_stage(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, Sh
         uint32_t off = 0;
         id<MTLBuffer> gb = addr ? guest_buffer(addr, &off) : nil;
         if (!gb) continue;
-        if (g_snapshot) {
-            Upload u = upload(mem::ptr(addr), size);
-            if (vertex) [enc setVertexBuffer:u.buf offset:u.offset atIndex:binding];
-            else [enc setFragmentBuffer:u.buf offset:u.offset atIndex:binding];
+        // a block of a display list: its bytes as submitted (gx2/submitted_uniforms.h), uploaded
+        // once per submission and upload pool chunk (guest memory is what the GPU reads later)
+        if (const uint8_t* submitted = gx2::submitted_uniform_block(addr, size)) {
+            Upload u = submitted_upload(addr, size, submitted);
+            bind_buffer(enc,vertex,u.buf,u.offset,binding,record);
+            continue;
+        }
+        Upload u;
+        if (g_snapshot || rewritten_copy(kRangeUniform, addr, size, u)) {
+            if (g_snapshot) u = upload(mem::ptr(addr), size);
+            bind_buffer(enc,vertex,u.buf,u.offset,binding,record);
         } else {
-            if (vertex) [enc setVertexBuffer:gb offset:off atIndex:binding];
-            else [enc setFragmentBuffer:gb offset:off atIndex:binding];
+            bind_buffer(enc,vertex,gb,off,binding,record);
         }
     }
 }
@@ -1175,6 +1885,20 @@ static bool ensure_pass(Surface* const* colors, const uint32_t* colorSlices, Sur
     R.passDepth = depth;
     R.passDepthSlice = depthSlice;
     return R.enc != nil;
+}
+
+// cloud prototype (metal_clouds.mm): opens a pass on colour target 0 of the registers (and their depth
+// buffer), when the sky-cloud hook finds no open pass
+bool open_target_pass(const uint32_t* regs) {
+    uint32_t slice = 0, depthSlice = 0;
+    Surface* colors[8] = {};
+    uint32_t slices[8] = {};
+    colors[0] = color_target(regs, 0, &slice);
+    slices[0] = slice;
+    if (!colors[0]) return false;
+    Surface* depth = regs[mmDB_DEPTH_BASE] ? depth_target(regs, &depthSlice) : nullptr;
+    if (depth && (depth->tex.width < colors[0]->tex.width || depth->tex.height < colors[0]->tex.height)) depth = nullptr;
+    return ensure_pass(colors, slices, depth, depthSlice);
 }
 
 // ---------------------------------------------------------------- indices
@@ -1281,6 +2005,15 @@ std::vector<PipelineRecipe> g_pending_pipelines;
 // hashes of the pipeline recipes already in the cache file or head start, so a pipeline the game asks
 // for before its queued recipe is built isn't appended again
 std::unordered_set<uint64_t> g_known_pipelines;
+// versioned file (metal_cache_file.h; TPHD_SHADER_CACHE_VERSIONING=0: the unversioned file as before)
+bool cache_versioning() {
+    static const bool on = [] { const char* e = getenv("TPHD_SHADER_CACHE_VERSIONING"); return !e || strcmp(e, "0"); }();
+    return on;
+}
+// recipes of the user's own file, and those of them the background build found unresolvable (their
+// shaders or fetch shader are not in the cache): tombstoned when the build is done
+std::unordered_set<uint64_t> g_user_pipelines;
+std::vector<uint64_t> g_stale_pipelines;
 
 std::string cache_path() {
     if (const char* e = getenv("TPHD_SHADER_CACHE")) return e;
@@ -1361,15 +2094,76 @@ static void cache_record_pipeline(const uint32_t* regs, Shader* vs, Shader* ps, 
     cache_write(kRecPipeline, v);
 }
 
+// the system the cache was written on: compiled Metal code (the OS's own cache) is per macOS and GPU
+static std::string cache_fingerprint() {
+    @autoreleasepool {
+        NSString* os = [[NSProcessInfo processInfo] operatingSystemVersionString];
+        NSString* gpu = R.device ? R.device.name : @"?";
+        return std::string("macOS ") + (os ? os.UTF8String : "?") + " | " + (gpu ? gpu.UTF8String : "?");
+    }
+}
+
+// The versioned file: what its header says, and the tombstones (recipe hash -> index of the last tombstone
+// naming it; a recipe recorded again after its tombstone is kept). Reads record headers only, plus the
+// header and tombstone records.
+struct CacheScan {
+    bool hasHeader = false;
+    mtlcache::Header header;
+    std::unordered_map<uint64_t, size_t> tombstones;
+};
+static CacheScan cache_scan(const std::string& path) {
+    CacheScan scan;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return scan;
+    mtlcache::Record r;
+    std::vector<uint8_t> raw;
+    for (size_t index = 0; mtlcache::read_record(f, r); index++) {
+        if (r.type == mtlcache::kRecHeader && index == 0 && mtlcache::inflate(r, raw))
+            scan.hasHeader = mtlcache::decode_header(raw.data(), raw.size(), scan.header);
+        else if (r.type == mtlcache::kRecTombstone && mtlcache::inflate(r, raw))
+            for (uint64_t h : mtlcache::decode_tombstone(raw)) scan.tombstones[h] = index;
+    }
+    fclose(f);
+    return scan;
+}
+
 // load and replay the recipes; runs once on the render thread before the first draw
+static void cache_load();
+static void cache_load_once() {
+    static bool loaded = (cache_load(), true);
+    (void)loaded;
+}
+
+
 static void cache_load() {
+    shaderlib_load();
     std::string path = cache_path();
     if (path == "0") { g_cache_disabled = true; return; }
     double t0 = now_ms();
     size_t shaders = 0, pipelines = 0;
+    // the setup's model sweep, record only (TPHD_DSWEEP_RECORD_ONLY=1): known, so not appended again, but never
+    // built. Its processes start from copies of one file and are merged by appended length
+    // (tools/installer/sweep_merge.py), so they never rewrite it.
+    static const bool recordOnly = [] { const char* e = getenv("TPHD_DSWEEP_RECORD_ONLY"); return e && *e == '1'; }();
+    const bool versioned = cache_versioning();
+    const mtlcache::Header ours = mtlcache::current(sizeof(PipelineRecipe), versioned ? cache_fingerprint() : std::string());
+    CacheScan scan;
+    mtlcache::Policy policy;
+    if (versioned) {
+        scan = cache_scan(path);
+        policy = mtlcache::policy(scan.hasHeader, scan.header, ours);
+    }
+    // rows the rewrite leaves out besides the policy's: damaged, torn, of the wrong size, tombstoned, repeated
+    size_t staleRows = 0, repeatedRows = 0;
+    bool damaged = false;
+    auto stalePipeline = [&](uint64_t h, size_t index) {
+        auto t = scan.tombstones.find(h);
+        return t != scan.tombstones.end() && t->second > index;
+    };
     if (FILE* f = fopen(path.c_str(), "rb")) {
         static std::vector<uint32_t> regs(0x10000);
         std::unordered_map<std::string, uint32_t> copies;
+        std::unordered_set<uint64_t> rows;
         auto guest_copy = [&](const uint8_t* src, uint32_t size) {
             uint32_t& addr = copies[std::string((const char*)src, size)];
             if (!addr) {
@@ -1381,22 +2175,37 @@ static void cache_load() {
         g_cache_replaying = true;
         g_defer_compiles = true;
         uint32_t hdr[3];
-        while (fread(hdr, sizeof hdr, 1, f) == 1) {
+        for (size_t index = 0;; index++) {
+            if (fread(hdr, sizeof hdr, 1, f) != 1) break;
             std::vector<uint8_t> comp(hdr[2]), raw(hdr[1]);
-            if (fread(comp.data(), 1, hdr[2], f) != hdr[2]) break;
+            if (fread(comp.data(), 1, hdr[2], f) != hdr[2]) { damaged = true; break; }
+            if (versioned && (hdr[0] == mtlcache::kRecHeader || hdr[0] == mtlcache::kRecTombstone)) continue;
             uLongf rsize = hdr[1];
-            if (uncompress(raw.data(), &rsize, comp.data(), hdr[2]) != Z_OK || rsize != hdr[1]) break;
+            if (uncompress(raw.data(), &rsize, comp.data(), hdr[2]) != Z_OK || rsize != hdr[1]) { damaged = true; break; }
+            // a repeated row (after the stale checks: a recipe recorded again after its tombstone is kept)
+            auto repeated = [&] {
+                if (!versioned || rows.insert(mtlcache::fnv(comp.data(), comp.size(), mtlcache::fnv(&hdr[0], 4))).second)
+                    return false;
+                repeatedRows++;
+                return true;
+            };
             const uint8_t* p = raw.data();
             const uint8_t* end = p + raw.size();
             if (hdr[0] == kRecPipeline) {
+                if (!policy.pipelines) continue;
+                if (versioned && raw.size() != sizeof(PipelineRecipe)) { staleRows++; continue; }
+                const uint64_t h = hash_bytes(raw.data(), raw.size());
+                if (versioned && stalePipeline(h, index)) { staleRows++; continue; }
+                if (repeated()) continue;
                 PipelineRecipe r;
-                if (get(p, end, r) && g_known_pipelines.insert(hash_bytes(raw.data(), raw.size())).second) {
+                g_user_pipelines.insert(h);
+                if (get(p, end, r) && g_known_pipelines.insert(h).second && !recordOnly) {
                     g_pending_pipelines.push_back(r);
                     pipelines++;
                 }
                 continue;
             }
-            if (hdr[0] != kRecShader) continue;
+            if (hdr[0] != kRecShader || !policy.shaders || repeated()) continue;
             uint32_t vertex, size, fsSize, n;
             if (!get(p, end, vertex) || !get(p, end, size) || !get(p, end, fsSize) || !get(p, end, n)) break;
             if (p + size + fsSize + n * 8 > end) break;
@@ -1425,16 +2234,70 @@ static void cache_load() {
             get_shader_uncached(regs.data(), vertex, fs, fsKey);
             shaders++;
         }
+        if (!damaged && fgetc(f) != EOF) damaged = true;  // a torn record header at the end
         fclose(f);
         g_cache_replaying = false;
         g_defer_compiles = false;
     }
     void headstart_load();  // shader_headstart.mm
     headstart_load();
-    g_cache_out = fopen(path.c_str(), "ab");
+    if (g_shaderlibs) LOG("[gfx] shader library: %zu shaders from it, %zu compiled here", g_shaderlib_hits, g_shaderlib_misses);
+    if (versioned && policy.writable && !recordOnly) {
+        struct stat st {};
+        const bool exists = stat(path.c_str(), &st) == 0 && st.st_size > 0;
+        if (exists && (policy.rewrite || staleRows || repeatedRows || damaged || !scan.tombstones.empty())) {
+            // the same decisions as the replay above, applied to the file
+            mtlcache::RewriteStats rs;
+            const double tw = now_ms();
+            std::vector<uint8_t> raw;
+            const bool ok = mtlcache::rewrite(path, ours, [&](const mtlcache::Record& r, size_t index) {
+                if (r.type == kRecShader) return policy.shaders;
+                if (r.type != kRecPipeline) return true;  // other types: kept as they are
+                if (!policy.pipelines || r.raw != sizeof(PipelineRecipe) || !mtlcache::inflate(r, raw)) return false;
+                return !stalePipeline(hash_bytes(raw.data(), raw.size()), index);
+            }, rs);
+            LOG("[gfx] shader cache %s: %s; %zu rows kept, %zu stale and %zu repeated left out%s (%.0f ms)",
+                ok ? "rewritten" : "NOT rewritten (write failed)", policy.reason ? policy.reason : "stale rows",
+                rs.kept, rs.dropped, rs.duplicates, rs.damaged ? ", damaged end cut" : "",
+                now_ms() - tw);
+        } else if (policy.reason) {
+            LOG("[gfx] shader cache: %s", policy.reason);
+        }
+        g_cache_out = fopen(path.c_str(), "ab");
+        if (g_cache_out && !exists) {
+            mtlcache::Record hr;
+            if (mtlcache::make_record(mtlcache::kRecHeader, mtlcache::encode_header(ours), hr)) {
+                mtlcache::write_compressed(g_cache_out, hr);
+                fflush(g_cache_out);
+            }
+        }
+    } else if (!versioned || policy.writable) {
+        g_cache_out = fopen(path.c_str(), "ab");
+    } else {
+        LOG("[gfx] shader cache: %s", policy.reason);
+    }
     if (shaders || pipelines)
         LOG("[gfx] shader cache: replayed %zu shaders, %zu pipelines queued (%.0f ms) from %s", shaders, pipelines,
             now_ms() - t0, path.c_str());
+}
+
+// the background build is done: recipes of the user's file it couldn't resolve get a tombstone, so the next
+// start leaves them out of the file. Not while the head start is switched off (TPHD_HEADSTART=0): the
+// user's recipes may name head-start shaders.
+static void cache_tombstone_stale() {
+    if (g_stale_pipelines.empty()) return;
+    std::vector<uint64_t> stale;
+    stale.swap(g_stale_pipelines);
+    const char* hs = getenv("TPHD_HEADSTART");
+    static const bool recordOnly = [] { const char* e = getenv("TPHD_DSWEEP_RECORD_ONLY"); return e && *e == '1'; }();
+    if (!cache_versioning() || !g_cache_out || recordOnly || (hs && !strcmp(hs, "0"))) return;
+    mtlcache::Record r;
+    if (!mtlcache::make_record(mtlcache::kRecTombstone, mtlcache::encode_tombstone(stale), r)) return;
+    mtlcache::write_compressed(g_cache_out, r);
+    fflush(g_cache_out);
+    // a live use of one of them records it again (after the tombstone, so it is kept)
+    for (uint64_t h : stale) g_known_pipelines.erase(h);
+    LOG("[gfx] shader cache: %zu unresolvable pipeline recipes marked stale", stale.size());
 }
 
 // build queued pipelines whose shaders have finished compiling, at most `budget` of them and only
@@ -1455,8 +2318,13 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
         auto vi = g_shaders.find(r.vsKey), pi = g_shaders.find(r.psKey);
         auto fi = g_fetch.find(r.fsKey);
         auto finallyFailed = [](Shader* sh) { return sh->state == CS_FAILED && (!sh->dec || sh->attempts >= kCompileAttempts); };
-        if (vi == g_shaders.end() || pi == g_shaders.end() || fi == g_fetch.end() || !fi->second ||
-            finallyFailed(vi->second) || finallyFailed(pi->second)) {
+        const bool missing = vi == g_shaders.end() || pi == g_shaders.end() || fi == g_fetch.end() || !fi->second;
+        if (missing || finallyFailed(vi->second) || finallyFailed(pi->second)) {
+            // stale only when something it names is gone: a failed compile may work on another macOS
+            if (missing && cache_versioning()) {
+                const uint64_t h = hash_bytes(&r, sizeof r);
+                if (g_user_pipelines.count(h)) g_stale_pipelines.push_back(h);
+            }
             g_pending_pipelines[i] = g_pending_pipelines.back();  // unusable recipe
             g_pending_pipelines.pop_back();
             g_recipes_dropped++;
@@ -1465,6 +2333,18 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
         retry_failed_compile(vi->second);
         retry_failed_compile(pi->second);
         if (vi->second->state != CS_READY || pi->second->state != CS_READY) { i++; continue; }
+        // without a depth attachment, a depth-writing pixel shader's variant goes in (get_pipeline)
+        if (Shader* nd = r.tf.depth ? nullptr : pi->second->noDepth) {
+            if (finallyFailed(nd)) {
+                g_pending_pipelines[i] = g_pending_pipelines.back();
+                g_pending_pipelines.pop_back();
+                g_recipes_dropped++;
+                continue;
+            }
+            retry_failed_compile(nd);
+            compile_deferred(nd);
+            if (nd->state != CS_READY) { i++; continue; }
+        }
         for (int k = 0; k < 8; k++) regs[REGADDR::CB_BLEND0_CONTROL + k] = r.blend[k];
         regs[REGADDR::CB_COLOR_CONTROL] = r.colorControl;
         regs[REGADDR::CB_TARGET_MASK] = r.targetMask;
@@ -1482,6 +2362,7 @@ static void build_pending_pipelines(int budget, int maxInFlight) {
 
 // build cached pipelines whose shaders have finished compiling; a few per frame
 void cache_warm_step() {
+    release_compiled_sources();
     // a few background compiles per frame keep the startup burst from starving the game, and none
     // start while the game's own compiles keep the compiler busy (TPHD_BG_COMPILES, default 8 in flight)
     static const int maxInFlight = getenv("TPHD_BG_COMPILES") ? atoi(getenv("TPHD_BG_COMPILES")) : 8;
@@ -1497,6 +2378,7 @@ void cache_warm_step() {
         queued = false;
         LOG("[gfx] background pipelines done by frame %llu: %zu built, %zu unresolved", (unsigned long long)R.frame,
             g_recipes_built, g_recipes_dropped);
+        cache_tombstone_stale();
     }
 }
 
@@ -1512,8 +2394,17 @@ void report_skips() {
     for (int i = 0; i < SK_COUNT; i++)
         if (g_skip[i]) n += snprintf(buf + n, sizeof buf - n, " %s=%llu", kSkipNames[i], (unsigned long long)g_skip[i]);
     if (n) LOG("[gfx] skipped draws:%s", buf);
-    LOG("[gfx] %zu shaders, %zu pipelines; ms decompile %.0f, msl %.0f, pipeline %.0f", g_shaders.size(), g_pipelines.size(),
-        g_t_decompile, g_t_msl, g_t_pipeline);
+    LOG("[gfx] %zu shaders (%zu wide keys known), %zu pipelines; ms decompile %.0f, msl %.0f, pipeline %.0f", g_translations,
+        g_shaders.size(), g_pipelines.size(), g_t_decompile, g_t_msl, g_t_pipeline);
+    if (g_key_checks)
+        LOG("[gfx shader key] %llu wide keys verified, %llu violations", (unsigned long long)g_key_checks,
+            (unsigned long long)g_key_violations);
+    // since the start: compile waits of draws (the frame's budget, TPHD_COMPILE_WAIT_MS, or without one for
+    // targets not redrawn every frame), budgeted waits that ran out, and draws skipped while compiling
+    LOG("[gfx] compile waits: %llu (%.0f ms in all), %llu ran out of the frame's budget; draws skipped while compiling: "
+        "%llu shader, %llu pipeline", (unsigned long long)g_compile_waits, g_compile_wait_ms,
+        (unsigned long long)g_compile_wait_timeouts, (unsigned long long)g_skip[SK_COMPILING],
+        (unsigned long long)g_skip[SK_PIPE_COMPILING]);
     if (g_must_run_waits)
         LOG("[gfx] draws that waited for their compile (targets not redrawn every frame): %llu, %.0f ms in all",
             (unsigned long long)g_must_run_waits, g_must_run_wait_ms);
@@ -1522,17 +2413,257 @@ void report_skips() {
     uint64_t faults, protectedPages;
     wwatch::take_stats(faults, protectedPages);
     LOG("[gfx] last 300 frames: %llu full texture checks (%.1f MiB hashed), %llu uploads, %llu invalidates marking %llu surfaces, "
-        "%llu texture page write faults, %llu pages protected",
+        "%llu texture page write faults, %llu pages protected; staging: %llu levels from the upload pool (%.1f MiB), "
+        "%llu own buffers (%.1f MiB)",
         (unsigned long long)g_stat_full_checks, g_stat_hashed_bytes / 1048576.0, (unsigned long long)g_stat_uploads,
         (unsigned long long)g_stat_invalidates, (unsigned long long)g_stat_invalidated_surfaces, (unsigned long long)faults,
-        (unsigned long long)protectedPages);
+        (unsigned long long)protectedPages, (unsigned long long)g_stat_staging_pool, g_stat_staging_pool_bytes / 1048576.0,
+        (unsigned long long)g_stat_staging_buffers, g_stat_staging_buffer_bytes / 1048576.0);
+    g_stat_staging_pool = g_stat_staging_pool_bytes = g_stat_staging_buffers = g_stat_staging_buffer_bytes = 0;
     g_stat_full_checks = g_stat_uploads = g_stat_invalidates = g_stat_invalidated_surfaces = g_stat_hashed_bytes = 0;
+    for (int k = 0; k < kRangeKinds; k++) {
+        size_t dynamicRanges = 0;
+        for (auto& [key, r] : g_guest_ranges[k]) dynamicRanges += r.dynamic;
+        LOG("[gfx] last 300 frames: %llu rewritten %s copies (%.1f MiB); %zu of %zu ranges rewritten by the CPU",
+            (unsigned long long)g_range_copies[k], k == kRangeVertex ? "vertex buffer" : "uniform block",
+            g_range_copy_bytes[k] / 1048576.0, dynamicRanges, g_guest_ranges[k].size());
+        g_range_copies[k] = g_range_copy_bytes[k] = 0;
+    }
 }
 
+
+// cloud research prototype (metal_clouds.mm)
+bool clouds_draw(id<MTLRenderCommandEncoder> enc, const MTLViewport& vp, Surface* const* colors, const uint32_t* colorSlices,
+                 Surface* depth, uint32_t depthSlice, bool (*ensure)(Surface* const*, const uint32_t*, Surface*, uint32_t));
+bool clouds_sky_surface(Surface* s);
+bool clouds_shadow_target(Surface* s);
+bool clouds_shadow_depth(Surface* s);
+void clouds_shadows_now();
+void clouds_after_sky_composite(id<MTLRenderCommandEncoder> enc, const uint32_t* regs, const MTLViewport& vp, bool hasDepth,
+                                id<MTLDepthStencilState> depthState, bool (*ensure)(Surface* const*, const uint32_t*, Surface*, uint32_t));
+void clouds_mark_start(Surface* const* colors, const uint32_t* colorSlices, Surface* depth, uint32_t depthSlice,
+                       bool (*ensure)(Surface* const*, const uint32_t*, Surface*, uint32_t));
+namespace {
+struct BackdropDrawReplay {
+    MetalDrawBindings bindings;
+    std::vector<uint32_t> indices;
+    MTLPrimitiveType primitive;
+    Shader* vertex = nullptr;
+    Shader* pixel = nullptr;
+    LatteFetchShader* fetch = nullptr;
+    uint64_t fetchKey = 0;
+};
+BackdropDrawReplay* backdropBindings = nullptr;
+struct BackdropStorage {
+    id<MTLTexture> texture = nil;
+    std::atomic<bool> complete{true};
+};
+struct BackdropCapture {
+    std::shared_ptr<BackdropStorage> storage;
+    std::unique_ptr<Surface> surface;
+    MetalBackdropSource source;
+    uint64_t ticket = 0;
+    unsigned coverage = 0;
+};
+gamepad_backdrop::ScanCache backdropScans;
+std::vector<std::shared_ptr<BackdropCapture>> pendingBackdrops;
+std::vector<std::shared_ptr<BackdropStorage>> backdropPool;
+std::shared_ptr<BackdropCapture> backdropCapture;
+uint64_t backdropTicket = 0, lastBackdropFrame = 0;
+unsigned backdropExpected = 0, backdropFinished = 0;
+bool backdropScope = false, backdropFailed = false, backdropReplay = false, backdropEncoded = false;
+// The textures last scanned out to the GamePad (gamepad_backdrop_scan). Only a
+// pane drawn into one of them can be selected; the same menu background drawn
+// into other targets (in Off-TV Play the TV's "Currently playing on Wii U
+// GamePad" screen, twice per frame) is neither captured nor allowed to cancel
+// the GamePad's pending capture (backdropForeign). As on Vulkan (#493).
+std::array<uint64_t, 4> backdropScanned{};
+unsigned backdropScannedNext = 0;
+bool backdropForeign = false;
+bool backdrop_gamepad_target(id<MTLTexture> texture) {
+    const auto key = metal_backdrop_source_key(texture);
+    return key && std::find(backdropScanned.begin(), backdropScanned.end(), key) != backdropScanned.end();
+}
+void backdrop_trace(const char* phase, uint64_t a=0, uint64_t b=0, uint64_t c=0) {
+    static const uint64_t first=[] { const char* e=std::getenv("TPHD_GAMEPAD_BACKDROP_LOG"); return e&&*e?std::strtoull(e,nullptr,10):~uint64_t{0}; }();
+    if(aspect::game_frame()<first)return;
+    // Empty scanouts before a menu appears must not exhaust the pane quota.
+    static unsigned logged[15]{};
+    const char* phases[]={"begin","end","draw","blend","replay","clear","scan","prepare","format-reject","existing-reject","pool-reject","texture-reject","encoder-reject","release"};
+    unsigned slot=0;while(slot<14 && std::strcmp(phase,phases[slot]))++slot;
+    if(logged[slot]++ >= (slot>=5?16u:100u))return;
+    LOG("[metal backdrop] phase=%s game=%llu render=%llu a=%llx b=%llx c=%llx",phase,
+        (unsigned long long)aspect::game_frame(),(unsigned long long)R.frame,
+        (unsigned long long)a,(unsigned long long)b,(unsigned long long)c);
+}
+unsigned capture_coverage(const uint32_t* regs) {
+    if (((regs[REGADDR::CB_TARGET_MASK] & 15) & 7) != 7 || (regs[REGADDR::DB_DEPTH_CONTROL] & 7)) return 0;
+    if (!((regs[REGADDR::CB_COLOR_CONTROL] >> 8) & 1)) return 2;
+    LATTE_CB_BLENDN_CONTROL blend; uint32_t raw = regs[REGADDR::CB_BLEND0_CONTROL];
+    memcpy(&blend, &raw, 4);
+    if (blend_op(uint32_t(blend.get_COLOR_COMB_FCN())) != MTLBlendOperationAdd) return 0;
+    const auto source = blend_factor(uint32_t(blend.get_COLOR_SRCBLEND()));
+    const auto destination = blend_factor(uint32_t(blend.get_COLOR_DSTBLEND()));
+    if (source == MTLBlendFactorOne && destination == MTLBlendFactorZero) return 2;
+    return (source == MTLBlendFactorSourceAlpha || source == MTLBlendFactorOne) &&
+           destination == MTLBlendFactorOneMinusSourceAlpha ? 1 : 0;
+}
+uint64_t backdrop_bytes(id<MTLTexture> texture) {
+    if (!texture) return 0;
+    return uint64_t(texture.width) * texture.height * (texture.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4);
+}
+uint64_t backdrop_pool_bytes() {
+    uint64_t bytes = 0;
+    for (const auto& slot : backdropPool) bytes += backdrop_bytes(slot->texture);
+    return bytes;
+}
+bool prepare_backdrop(Surface* source, unsigned coverage) {
+    const auto pixel = source->tex.pixelFormat;
+    backdrop_trace("prepare",pixel,(uint64_t(source->tex.width)<<32)|source->tex.height,backdropPool.size());
+    const auto capturePixel = gamepad_capture_pixel_format(pixel);
+    if(capturePixel == MTLPixelFormatInvalid) {backdrop_trace("format-reject",pixel);return false;}
+    if (backdropCapture) {
+        const bool match=backdropCapture->source.matches(source->tex) && backdropCapture->coverage == coverage;
+        if(!match)backdrop_trace("existing-reject",backdropCapture->source.key(),metal_backdrop_source_key(source->tex),backdropCapture->coverage);
+        return match;
+    }
+    auto capture = std::make_shared<BackdropCapture>();
+    capture->source.texture = source->tex; capture->ticket = ++backdropTicket; capture->coverage = coverage;
+    capture->surface = std::make_unique<Surface>(*source);
+    auto& surface = *capture->surface;
+    // At most about 1920x1080 (gamepad_backdrop::capture_extent): the replay draws
+    // the same pane scaled (its guest-to-pixel factors shrink with the texture),
+    // the bars cover-scale it like a full-size one.
+    const auto size = gamepad_backdrop::capture_extent(unsigned(source->tex.width), unsigned(source->tex.height));
+    if (!size.width || !size.height) {backdrop_trace("texture-reject",pixel,source->tex.width,source->tex.height);return false;}
+    surface.sx *= float(size.width) / float(source->tex.width);
+    surface.sy *= float(size.height) / float(source->tex.height);
+    // Only the private Surface changes format. Pipeline metadata must match its
+    // promoted texture; source identity and scanout colour encoding stay native.
+    if(capturePixel != pixel) {
+        surface.format = 0x20; // GX2 R16_G16_B16_A16_FLOAT
+        surface.fmt = format_info(surface.format, false);
+    }
+    surface.addr = surface.mipAddr = 0; surface.mipChain.reset(); surface.spares.clear(); surface.levelRanges.clear();
+    MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:capturePixel width:size.width height:size.height mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    d.storageMode = MTLStorageModePrivate;
+    // Bounded, nonblocking reuse. A slot is fenced by command completion and
+    // cannot alias the committed scan or an as-yet unscanned pane. Same-queue
+    // tracked-resource ordering also protects earlier presentation reads.
+    for (const auto& slot : backdropPool) {
+        if (!slot->complete.load(std::memory_order_acquire) || slot->texture == R.drc.backdrop) continue;
+        if (std::any_of(pendingBackdrops.begin(),pendingBackdrops.end(),[&](const auto& p){return p->storage == slot;})) continue;
+        capture->storage = slot; break;
+    }
+    if (!capture->storage) {
+        if (backdropPool.size() >= 4) {
+            uint64_t flags=0;unsigned index=0;
+            for(const auto& slot:backdropPool) { flags|=uint64_t(slot->complete.load())<<(index*2);flags|=uint64_t(slot->texture==R.drc.backdrop)<<(index*2+1);++index; }
+            backdrop_trace("pool-reject",flags,pendingBackdrops.size());return false;
+        } // Edge-colour fallback, never wait on the GPU.
+        capture->storage = std::make_shared<BackdropStorage>();
+        backdropPool.push_back(capture->storage);
+    }
+    auto storage = capture->storage;
+    if (!storage->texture || storage->texture.width != d.width || storage->texture.height != d.height || storage->texture.pixelFormat != capturePixel) {
+        // The same byte cap as Vulkan (gamepad_backdrop::kPoolBytes): beyond it, the edge-colour fallback.
+        const uint64_t wanted = uint64_t(d.width) * d.height * (capturePixel == MTLPixelFormatRGBA16Float ? 8 : 4);
+        if (!gamepad_backdrop::fits_pool(backdrop_pool_bytes(), backdrop_bytes(storage->texture), wanted)) {
+            backdrop_trace("pool-reject",backdrop_pool_bytes(),wanted,backdropPool.size());
+            if (!storage->texture) std::erase(backdropPool, storage);
+            return false;
+        }
+        storage->texture = [R.device newTextureWithDescriptor:d];
+    }
+    surface.tex = storage->texture;
+    if (!surface.tex) {backdrop_trace("texture-reject",pixel,d.width,d.height);return false;}
+    end_encoder();
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = surface.tex;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, coverage == 2 ? 1 : 0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [command_buffer() renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) {backdrop_trace("encoder-reject",pixel,d.width,d.height);return false;}
+    [encoder endEncoding];
+    storage->complete.store(false,std::memory_order_release);
+    backdropCapture = std::move(capture);
+    return true;
+}
+}
+void gamepad_backdrop_scope(const uint32_t*, bool begin) {
+    if (begin) {
+        backdrop_trace("begin",gamepad_backdrop::capture_enabled(),pendingBackdrops.size());
+        backdropCapture.reset(); backdropExpected = backdropFinished = 0; backdropFailed = backdropForeign = false;
+        backdropScope = gamepad_backdrop::capture_enabled();
+    } else {
+        if (backdropCapture) {
+            auto capture = backdropCapture;
+            // Fence after the complete tagged replay, including any earlier
+            // chunked submissions. Retain storage across resize/reset.
+            [command_buffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
+                capture->storage->complete.store(true,std::memory_order_release);
+            }];
+        }
+        const bool complete = backdropScope && gamepad_backdrop::capture_enabled() && !backdropFailed && backdropExpected && backdropExpected == backdropFinished && backdropCapture && backdropCapture->source.valid;
+        backdrop_trace("end",complete,(uint64_t(backdropExpected)<<32)|backdropFinished, (uint64_t(backdropFailed)<<1)|bool(backdropCapture));
+        if (!backdropForeign || backdropCapture) metal_backdrop_finish_scope(complete,backdropScans,pendingBackdrops);
+        if (complete) {
+            if (pendingBackdrops.size() >= 16) { pendingBackdrops.clear(); backdropScans.reset(); }
+            backdropScans.capture(backdropCapture->source.key(), backdropCapture->ticket);
+            pendingBackdrops.push_back(backdropCapture);
+            lastBackdropFrame = R.frame;
+        }
+        backdropScope = false; backdropCapture.reset();
+    }
+}
+void gamepad_backdrop_scan(Surface* source) {
+    if (const auto key = metal_backdrop_source_key(source->tex); key && !backdrop_gamepad_target(source->tex))
+        backdropScanned[backdropScannedNext++ % backdropScanned.size()] = key;
+    const auto selection = backdropScans.scan(metal_backdrop_source_key(source->tex));
+    backdrop_trace("scan",metal_backdrop_source_key(source->tex),selection.ticket,pendingBackdrops.size());
+    R.drc.backdrop = nil;
+    for (const auto& capture : pendingBackdrops)
+        if (capture->ticket == selection.ticket) { R.drc.backdrop = capture->surface->tex; break; }
+    pendingBackdrops.clear();
+}
+void gamepad_backdrop_clear(Surface* source) {
+    if(backdropCapture || !pendingBackdrops.empty())backdrop_trace("clear",metal_backdrop_source_key(source->tex),pendingBackdrops.size());
+    if (backdropCapture && backdropCapture->source.clear(source->tex)) backdropFailed = true;
+    std::erase_if(pendingBackdrops, [source](const auto& p) { return p->source.matches(source->tex); });
+}
+// Once per presentation (swap), outside any pane scope: as on Vulkan, turning
+// the option off drops every capture at once (none is shown while off), and
+// idle pool textures go after kIdleFrames presentations without a capture.
+// Only completed slots are dropped; the command buffers retain what they use.
+void gamepad_backdrop_maintain() {
+    if (backdropScope || backdropReplay) return;
+    const bool on = gamepad_backdrop::enabled.load(std::memory_order_relaxed);
+    if (!gamepad_backdrop::release_idle(on, R.frame, lastBackdropFrame) || backdropPool.empty()) return;
+    if (!on) { pendingBackdrops.clear(); backdropScans.reset(); R.drc.backdrop = nil; }
+    const auto before = backdropPool.size();
+    const auto bytes = backdrop_pool_bytes();
+    std::erase_if(backdropPool, [](const auto& slot) {
+        return slot->complete.load(std::memory_order_acquire) && slot->texture != R.drc.backdrop &&
+            std::none_of(pendingBackdrops.begin(), pendingBackdrops.end(), [&](const auto& p) { return p->storage == slot; });
+    });
+    if (backdropPool.size() != before) backdrop_trace("release", before - backdropPool.size(), bytes, on);
+}
+void gamepad_backdrop_reset() {
+    lastBackdropFrame = 0;
+    backdropScope = backdropReplay = false; backdropCapture.reset(); pendingBackdrops.clear(); backdropPool.clear();
+    backdropScans.reset(); R.drc.backdrop = nil;
+    backdropScanned = {}; backdropScannedNext = 0; backdropForeign = false;
+    gamepad_backdrop::set_capture_requested(false);
+}
 void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, uint32_t baseVertex,
           uint32_t instances) {
-    static bool cacheLoaded = (cache_load(), true);
-    (void)cacheLoaded;
+    const bool captureDraw = backdropScope && !backdropReplay && gamepad_backdrop::capture_enabled();
+    if (captureDraw) ++backdropExpected;
+    std::optional<BackdropDrawReplay> capturedBindings;
+    if (captureDraw) capturedBindings.emplace();
+    cache_load_once();
     R.drawCount++;
     extern uint32_t g_draws_since_commit;
     g_draws_since_commit++;
@@ -1546,7 +2677,8 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
     if (regs[REGADDR::PA_CL_CLIP_CNTL] & (1 << 22)) { g_skip[SK_RASTER_KILL]++; return; }  // rasterization disabled
 
     uint64_t fsKey = 0;
-    LatteFetchShader* fs = get_fetch_shader(regs, &fsKey);
+    LatteFetchShader* fs = backdropReplay ? backdropBindings->fetch : get_fetch_shader(regs, &fsKey);
+    if (backdropReplay) fsKey = backdropBindings->fetchKey;
     if (!fs) {
         if (g_skip[SK_NO_FETCH]++ < 5) {
             uint32_t prog = regs[mmSQ_PGM_START_FS] << 8;
@@ -1555,24 +2687,65 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
         }
         return;
     }
-    Shader* vs = get_shader(regs, true, fs, fsKey);
-    Shader* ps = get_shader(regs, false, fs, fsKey);
+    Shader* vs = backdropReplay ? backdropBindings->vertex : get_shader(regs, true, fs, fsKey);
+    Shader* ps = backdropReplay ? backdropBindings->pixel : get_shader(regs, false, fs, fsKey);
     if (!vs || !ps || !vs->dec || !ps->dec) { g_skip[SK_NO_SHADER]++; return; }  // translation failed
-    // must this draw run even if its compile takes longer than the budget? (see wait_compiled)
     const LatteContextRegister& lcr = *(const LatteContextRegister*)regs;
     uint8_t mask = LatteMRT::GetActiveColorBufferMask(ps->dec, lcr);
-    {
+    Surface* colors[8] = {};
+    uint32_t colorSlices[8] = {}, depthSlice = 0;
+    const auto claim = gfx::size_request(ps->kind);
+    for (int i = 0; i < 8; i++)
+        if (!backdropReplay && (mask & (1 << i))) colors[i] = color_target(regs, i, &colorSlices[i], claim);
+    Surface* depth = !backdropReplay && LatteMRT::GetActiveDepthBufferMask(lcr) ? depth_target(regs, &depthSlice) : nullptr;
+    if (backdropReplay) {
+        if (!backdropCapture) return;
+        colors[0] = backdropCapture->surface.get(); colorSlices[0] = 0;
+        for (int i = 1; i < 8; ++i) colors[i] = nullptr;
+        depth = nullptr;
+    }
+    if (depth && depth->width == 1280 && depth->height == 720) R.mainDepthAddr = depth->addr;
+    // must this draw run even if its compile takes longer than the budget? (see wait_compiled)
+    const bool fast = bgshaders::enabled();
+    const bool bgOn = fast && !g_hires_redraw;  // the AO pass's hires redraw of a draw always waits
+    auto writesColor = [&](int i) { return colors[i] && ((regs[REGADDR::CB_TARGET_MASK] >> (4 * i)) & 15); };
+    const uint32_t depthControl = regs[REGADDR::DB_DEPTH_CONTROL];  // bit 0 stencil, bit 2 depth write
+    const bool writesDepth = depth && ((depthControl & 4) || ((depthControl & 1) && depth->fmt.stencil));
+    if (!fast) {  // Off: the long-standing rule (see wait_compiled)
         auto notRedrawn = [](uint32_t addr) {
             auto it = g_target_drawn.find(addr);
-            return it == g_target_drawn.end() || it->second + 1 < R.frame;
+            return it == g_target_drawn.end() || it->second.must_wait(R.frame);
         };
         bool must = false;
         for (int i = 0; i < 8 && !must; i++)
             if ((mask & (1 << i)) && regs[mmCB_COLOR0_BASE + i]) must = notRedrawn(regs[mmCB_COLOR0_BASE + i]);
         if (!must && LatteMRT::GetActiveDepthBufferMask(lcr) && regs[mmDB_DEPTH_BASE]) must = notRedrawn(regs[mmDB_DEPTH_BASE]);
         g_draw_must_run = must;
+        g_draw_verdict = bgshaders::kOff;
+    } else {
+        g_draw_verdict = bgshaders::kOff;  // the hires redraw: always waits
+        if (bgOn) {
+            bgshaders::TargetFacts written[8], depthFacts;
+            int n = 0;
+            for (int i = 0; i < 8; i++)
+                if (writesColor(i)) written[n++] = bgshaders::tracker().facts(colors[i]->addr, R.frame);
+            if (writesDepth) depthFacts = bgshaders::tracker().facts(depth->addr, R.frame);
+            // the depth buffer the game's sun check peeks (peek_z) waits even before the first peek
+            if (writesDepth && depth->addr == R.mainDepthAddr) depthFacts.peeked = true;
+            g_draw_verdict = bgshaders::classify(bgshaders::level(), written, n, writesDepth ? &depthFacts : nullptr);
+        }
+        g_draw_must_run = g_draw_verdict != bgshaders::kSkippable;
+        g_draw_counted = false;
     }
     struct MustRunReset { ~MustRunReset() { g_draw_must_run = false; } } mustRunReset;
+    // a draw left out while its compile goes on (Shader compile Fast)
+    auto leftOut = [&] {
+        if (!fast) return;
+        bgshaders::skipped(R.frame);
+        for (int i = 0; i < 8; i++)
+            if (writesColor(i)) bgshaders::tracker().left_out(colors[i]->addr, R.frame);
+        if (writesDepth) bgshaders::tracker().left_out(depth->addr, R.frame);
+    };
     retry_failed_compile(vs, g_draw_must_run);
     retry_failed_compile(ps, g_draw_must_run);
     if (vs->state == CS_FAILED || ps->state == CS_FAILED) { g_skip[SK_NO_SHADER]++; return; }
@@ -1580,15 +2753,19 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
     compile_deferred(ps);
     if (!wait_compiled(vs->state) || !wait_compiled(ps->state)) {
         g_skip[SK_COMPILING]++;
+        if (vs->state == CS_PENDING || ps->state == CS_PENDING) leftOut();
         return;
     }
     rprof::mark(rprof::kShader);
 
-    Surface* colors[8] = {};
-    uint32_t colorSlices[8] = {}, depthSlice = 0;
-    for (int i = 0; i < 8; i++)
-        if (mask & (1 << i)) colors[i] = color_target(regs, i, &colorSlices[i]);
-    Surface* depth = LatteMRT::GetActiveDepthBufferMask(lcr) ? depth_target(regs, &depthSlice) : nullptr;
+    uint32_t guestW = colors[0] ? colors[0]->width : 0;  // the game's target size (viewport registers refer to it)
+    uint32_t guestH = colors[0] ? colors[0]->height : 0;
+    if (g_hires_redraw) {
+        g_hires_src = colors[0]->addr;
+        colors[0] = hires_surface(g_hires_color, colors[0]);
+        colorSlices[0] = 0;
+        if (depth) { depth = hires_surface(g_hires_depth, depth); depthSlice = 0; }
+    }
     // Metal requires matching attachment sizes; drop mismatching ones. Sizes here are the textures'
     // (internal resolution); kx/ky = texture pixels per guest pixel of the target.
     uint32_t w = 0, h = 0;
@@ -1607,26 +2784,52 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
     // textures must be uploaded before the render encoder opens
     static std::vector<uint32_t> indices;  // render thread only; keeps its capacity between draws
     MTLPrimitiveType ptype;
-    if (!build_indices(prim, count, indexType, indexAddr, indices, ptype)) { g_skip[SK_PRIM]++; return; }
+    if (backdropReplay) { indices = backdropBindings->indices; ptype = backdropBindings->primitive; }
+    else if (!build_indices(prim, count, indexType, indexAddr, indices, ptype)) { g_skip[SK_PRIM]++; return; }
+    if (captureDraw) {
+        capturedBindings->indices = indices; capturedBindings->primitive = ptype;
+        capturedBindings->vertex = vs; capturedBindings->pixel = ps;
+        capturedBindings->fetch = fs; capturedBindings->fetchKey = fsKey;
+    }
     rprof::mark(rprof::kIndices);
-    for (Shader* sh : {vs, ps}) {
+    bool samplesSky = false;  // cloud prototype: this draw reads the half-res sky buffer (its composite)
+    bool readsPicture = false;  // ... or the picture the cloud shadows go into
+    if (!backdropReplay) for (Shader* sh : {vs, ps}) {
         uint32_t texBase = sh == vs ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
         for (int u = 0; u < sh->dec->textureUnitListCount; u++) {
             uint8_t unit = sh->dec->textureUnitList[u];
             Surface* s = sampled_texture(&regs[texBase + unit * 7], sh->dec->textureUsesDepthCompare[unit]);
-            (void)s;
+            if (s && clouds_sky_surface(s)) samplesSky = true;
+            if (s && clouds_shadow_target(s)) readsPicture = true;
         }
     }
 
     rprof::mark(rprof::kTextures);
+    {
+        static const uint64_t traceFrame = getenv("TPHD_CLOUDS_TRACE_FRAME") ? strtoull(getenv("TPHD_CLOUDS_TRACE_FRAME"), nullptr, 10) : 0;
+        if (traceFrame && R.frame == traceFrame)
+            LOG("[ctrace] draw %llu: target %08X %ux%u depth %08X/%p fmt %lu ps %08X sky %d picture %d prim %X count %u dctl %08X",
+                (unsigned long long)R.drawCount, colors[0] ? colors[0]->addr : 0, colors[0] ? colors[0]->width : 0,
+                colors[0] ? colors[0]->height : 0, depth ? depth->addr : 0, (void*)depth, depth ? (unsigned long)depth->tex.pixelFormat : 0,
+                regs[mmSQ_PGM_START_PS] << 8, samplesSky, readsPicture, prim, count, regs[REGADDR::DB_DEPTH_CONTROL]);
+    }
+    // ... or a depth-only draw into its depth buffer is next (the game rewrites the depth there before its
+    // post effects, which would lose the islands and characters)
+    if (!readsPicture && !colors[0] && depth && clouds_shadow_depth(depth)) readsPicture = true;
+    if (readsPicture) clouds_shadows_now();
     if (!ensure_pass(colors, colorSlices, depth, depthSlice)) { g_skip[SK_PASS]++; return; }
     rprof::mark(rprof::kPass);
+    if (cloud_proto::g_active_seq) clouds_mark_start(colors, colorSlices, depth, depthSlice, ensure_pass);
     TargetFormats tf;
     for (int i = 0; i < 8; i++)
         if (colors[i]) tf.color[i] = colors[i]->format;
     if (depth) tf.depth = depth->format;
-    id<MTLRenderPipelineState> pipe = get_pipeline(regs, vs, ps, fs, fsKey, tf);
-    if (!pipe) { g_skip[SK_PIPE_COMPILING]++; return; }
+    id<MTLRenderPipelineState> pipe = get_pipeline(regs, vs, ps, fs, fsKey, tf, backdropReplay ? backdropCapture->coverage : 0);
+    if (!pipe) {
+        g_skip[SK_PIPE_COMPILING]++;
+        if (!g_draw_must_run) leftOut();  // else the build failed for good
+        return;
+    }
     rprof::mark(rprof::kPipeline);
     id<MTLRenderCommandEncoder> enc = R.enc;
     [enc setRenderPipelineState:pipe];
@@ -1676,34 +2879,45 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
     auto hi = [](uint32_t v, float k, uint32_t lim) { return std::min<uint32_t>((uint32_t)std::ceil(v * k - 0.01f), lim); };
     uint32_t sx = lo(tl & 0x7FFF, kx, w), sy = lo((tl >> 16) & 0x7FFF, ky, h);
     uint32_t ex = hi(br & 0x7FFF, kx, w), ey = hi((br >> 16) & 0x7FFF, ky, h);
+    float ax, ay;
+    if (aspect::content_clip() && target_aspect_factors(regs[mmCB_COLOR0_TILE] & 0xFFFF, regs[mmCB_COLOR0_FRAG], ax, ay))
+        aspect::panes::clip(w, h, ax, ay, sx, sy, ex, ey);
     if (ex <= sx || ey <= sy) { g_skip[SK_SCISSOR]++; return; }
     [enc setScissorRect:MTLScissorRect{sx, sy, ex - sx, ey - sy}];
+    if (cloud_proto::g_active_seq && clouds_draw(enc, vp, colors, colorSlices, depth, depthSlice, ensure_pass)) return;
     rprof::mark(rprof::kRecord);
     rprof::UploadKind vertexUploads(rprof::kUpVertex);
 
     // vertex buffers: small ones (UI, particles, dynamic geometry) are snapshotted like uniforms;
     // large static meshes are read from guest memory directly
     static const uint32_t kSnapshotLimit = getenv("TPHD_VB_SNAPSHOT") ? (uint32_t)atoi(getenv("TPHD_VB_SNAPSHOT")) : 256 * 1024;
+    if (backdropReplay) {
+        backdropBindings->bindings.apply(enc);
+    } else {
     for (auto& g : fs->bufferGroups) {
         uint32_t addr = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7];
         uint32_t size = regs[mmSQ_VTX_ATTRIBUTE_BLOCK_START + g.attributeBufferIndex * 7 + 1] + 1;
         uint32_t off = 0;
         id<MTLBuffer> b = guest_buffer(addr, &off);
         if (!b) continue;
+        Upload u;
         if (g_snapshot && size <= kSnapshotLimit) {
-            Upload u = upload(mem::ptr(addr), size);
-            [enc setVertexBuffer:u.buf offset:u.offset atIndex:GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex)];
+            u = upload(mem::ptr(addr), size);
+            bind_buffer(enc,true,u.buf,u.offset,GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex),captureDraw ? &capturedBindings->bindings : nullptr);
+        } else if (rewritten_copy(kRangeVertex, addr, size, u)) {
+            bind_buffer(enc,true,u.buf,u.offset,GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex),captureDraw ? &capturedBindings->bindings : nullptr);
         } else {
-            [enc setVertexBuffer:b offset:off atIndex:GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex)];
+            bind_buffer(enc,true,b,off,GET_MTL_VERTEX_BUFFER_INDEX(g.attributeBufferIndex),captureDraw ? &capturedBindings->bindings : nullptr);
         }
     }
     rprof::mark(rprof::kVertex);
     {
         rprof::UploadKind uploads(rprof::kUpUbo);  // Metal: uniform snapshots and bindings of both stages
         R.binding = true;
-        bind_stage(enc, regs, vs, true, colors);
-        bind_stage(enc, regs, ps, false, colors);
+        bind_stage(enc, regs, vs, true, colors, captureDraw ? &capturedBindings->bindings : nullptr);
+        bind_stage(enc, regs, ps, false, colors, captureDraw ? &capturedBindings->bindings : nullptr);
         R.binding = false;
+    }
     }
     rprof::mark(rprof::kUniforms);
 
@@ -1728,9 +2942,19 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
                         baseVertex:baseVertex
                       baseInstance:0];
     }
+    if (backdropReplay) {
+        backdropEncoded = true;
+        return; // private replay never changes game target history, AO or debug captures
+    }
     for (int i = 0; i < 8; i++)
-        if (colors[i] && regs[mmCB_COLOR0_BASE + i]) g_target_drawn[regs[mmCB_COLOR0_BASE + i]] = R.frame;
-    if (depth && regs[mmDB_DEPTH_BASE]) g_target_drawn[regs[mmDB_DEPTH_BASE]] = R.frame;
+        if (colors[i] && regs[mmCB_COLOR0_BASE + i]) g_target_drawn[regs[mmCB_COLOR0_BASE + i]].drawn(R.frame);
+    if (depth && regs[mmDB_DEPTH_BASE]) g_target_drawn[regs[mmDB_DEPTH_BASE]].drawn(R.frame);
+    if (bgOn) {  // Shader compile Fast: which targets are redrawn regularly
+        for (int i = 0; i < 8; i++)
+            if (writesColor(i)) bgshaders::tracker().drawn(colors[i]->addr, R.frame);
+        if (writesDepth) bgshaders::tracker().drawn(depth->addr, R.frame);
+    }
+    if (samplesSky) clouds_after_sky_composite(enc, regs, vp, depth != nullptr, get_depth_state(regs, depth != nullptr), ensure_pass);
     // debug: TPHD_DUMP_DRAWS=frame:i,j,k dumps color target 0 after those draws
     static uint64_t dumpFrame = ~0ull;
     static std::set<uint64_t> dumpDraws = [] {
@@ -1839,13 +3063,44 @@ void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexTyp
             dump_texture(depth->tex, name, false, false);
         }
     }
+    if (g_hires_redraw) { g_hires_frame = R.frame; return; }  // the private copy is ready for the occlusion pass
+    if (ao_hires_enabled() && colors[0] && ps->kind == gfx::ProgramKind::DepthDownsample) {
+        g_hires_redraw = true;
+        draw(regs, prim, count, indexType, indexAddr, baseVertex, instances);
+        g_hires_redraw = false;
+    }
+    if (captureDraw) {
+        ++backdropFinished;
+        const unsigned coverage = capture_coverage(regs);
+        backdrop_trace("draw",(uint64_t(mask)<<32)|coverage,
+            (uint64_t(regs[REGADDR::DB_DEPTH_CONTROL])<<32)|regs[REGADDR::CB_TARGET_MASK],
+            colors[0]?metal_backdrop_source_key(colors[0]->tex):0);
+        backdrop_trace("blend",regs[REGADDR::CB_COLOR_CONTROL],regs[REGADDR::CB_BLEND0_CONTROL],
+            (uint64_t(colorSlices[0])<<32)|uint32_t(cloud_proto::g_active_seq));
+        // Not a GamePad picture: no clear, no replay, no capture texture (the first
+        // scan of a new target uses the edge-colour fallback for that presentation).
+        if (colors[0] && !backdrop_gamepad_target(colors[0]->tex)) backdropForeign = backdropFailed = true;
+        else if (!colors[0] || mask != 1 || colorSlices[0] || cloud_proto::g_active_seq || !coverage ||
+            !prepare_backdrop(colors[0], coverage)) backdropFailed = true;
+        if (!backdropFailed) {
+            backdropReplay = true; backdropEncoded = false;
+            backdropBindings = &*capturedBindings;
+            draw(regs, prim, count, indexType, indexAddr, baseVertex, instances);
+            backdropBindings = nullptr; backdropReplay = false;
+            backdrop_trace("replay",backdropEncoded,backdropFailed);
+            if (!backdropEncoded) backdropFailed = true;
+            // Replayed bindings/RTs never leak into the next ordinary draw.
+            end_encoder();
+        }
+    }
+
 }
 
 // ---------------------------------------------------------------- shader head start hooks (shader_headstart.mm)
 // Translate one program from a head-start record: regs hold its state, with the program (and the
 // fetch shader) already placed in guest memory. Not recorded into the user cache. compileNow starts
 // the Metal compile right away instead of deferring it to first use.
-bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow) {
+bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow, uint64_t* sharedKey, uint64_t* wideKey) {
     bool replaying = g_cache_replaying, defer = g_defer_compiles;
     g_cache_replaying = true;
     g_defer_compiles = !compileNow;
@@ -1853,6 +3108,12 @@ bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow) {
     LatteFetchShader* fs = vertex ? get_fetch_shader(regs, &fsKey) : nullptr;
     Shader* s = (!vertex || fs) ? get_shader_uncached(regs, vertex, fs, fsKey) : nullptr;
     if (s && compileNow) compile_deferred(s);
+    if (sharedKey) *sharedKey = s ? s->key : 0;  // the shader this state shares (its first state's wide key)
+    if (wideKey && (!vertex || fs)) {  // this state's own wide key (pipeline recipes name shaders by it)
+        const uint32_t start = vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
+        const uint64_t base = program_hash(regs[start] << 8, regs[start + 1] << 3) ^ (vertex ? 0x1111 : 0x2222);
+        *wideKey = wide_key(regs, vertex, base, fsKey);
+    }
     g_cache_replaying = replaying;
     g_defer_compiles = defer;
     return s && s->state != CS_FAILED;
@@ -1860,6 +3121,24 @@ bool headstart_translate(const uint32_t* regs, bool vertex, bool compileNow) {
 
 // Metal compiles (shaders and pipelines) that haven't finished yet
 size_t headstart_compiling() { return std::max(0, g_compiles_in_flight.load()); }
+// Called after the in-flight count reaches zero: callbacks have published every
+// final state before decrementing it, so setup can report actual compile failures.
+size_t headstart_failures() {
+    size_t failed = 0;
+    std::unordered_set<const Shader*> seen;  // g_shaders maps several wide keys to a shared shader
+    for (const auto& [key, shader] : g_shaders)
+        if (seen.insert(shader).second) failed += shader->state.load(std::memory_order_acquire) == CS_FAILED;
+    for (const auto& [key, pipeline] : g_pipelines) failed += pipeline->status.load(std::memory_order_acquire) == CS_FAILED;
+    return failed;
+}
+// distinct shaders (translations) and pipelines the Metal renderer holds
+void headstart_counts(size_t& shaders, size_t& pipelines) {
+    std::unordered_set<const Shader*> seen;
+    for (const auto& [key, shader] : g_shaders) seen.insert(shader);
+    shaders = seen.size();
+    pipelines = g_pipelines.size();
+}
+
 
 // queue a head-start pipeline recipe (a raw kRecPipeline record); built like the user cache's, once
 // its shaders are compiled
@@ -1878,6 +3157,16 @@ size_t headstart_build_pipelines(int maxInFlight, size_t& built, size_t& dropped
     built = g_recipes_built;
     dropped = g_recipes_dropped;
     return g_pending_pipelines.size();
+}
+
+// `tphd --warm-shaders` with TPHD_SHADERLIB_SOURCES, after the warm: the live cache's shaders too (recorded in
+// play and by setup's model sweep; most of the game's), so the library holds what a launch replays. Returns
+// false if no source was written.
+bool shaderlib_export_finish() {
+    if (!g_shaderlib_sources) return true;
+    cache_load_once();  // the live cache's shaders, translated: their sources written too
+    LOG("[warm] shader library: %zu sources written to %s", g_shaderlib_sources_written, g_shaderlib_sources);
+    return g_shaderlib_sources_written > 0;
 }
 
 }  // namespace gfx

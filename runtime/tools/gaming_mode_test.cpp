@@ -1,32 +1,69 @@
-// Tests platform/gaming_mode.h: which environments are a gamescope session (SteamOS Gaming Mode), and the
-// start-up defaults (full screen, the GamePad picture in the TV window) that apply only to unchosen settings.
-#include <cassert>
-#include <cstdio>
-#include <cstring>
 #include "platform/gaming_mode.h"
-using namespace gaming_mode;
-static bool is(const char* got, const char* want) { return got && want ? !strcmp(got, want) : got == want; }
+#include "gfx/display_modes.h"
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+void log_msg(const char*, ...) {}
+namespace input { void set_touch(bool, float, float) {} }
+namespace aspect { void set_window_aspect(float) {} }
+#ifdef _WIN32
+static void setenv(const char* name, const char* value, int) {
+    _putenv_s(name, value);
+}
+static void unsetenv(const char* name) { _putenv_s(name, ""); }
+#endif
 int main() {
-    // SteamOS Gaming Mode as a native Linux game sees it
-    assert(is(detect(Platform::Linux, {"gamescope", "gamescope-0", "gamescope-0", nullptr}), "XDG_CURRENT_DESKTOP"));
-    assert(is(detect(Platform::Linux, {nullptr, "gamescope-0", nullptr, nullptr}), "WAYLAND_DISPLAY"));
-    assert(is(detect(Platform::Linux, {"KDE", "wayland-0", "gamescope-0", nullptr}), "GAMESCOPE_WAYLAND_DISPLAY"));
-    // a desktop session (SteamOS Desktop Mode, KDE, GNOME) is not
-    assert(is(detect(Platform::Linux, {"KDE", "wayland-0", nullptr, nullptr}), nullptr));
-    assert(is(detect(Platform::Linux, {"KDE", "wayland-0", "", nullptr}), nullptr));
-    assert(is(detect(Platform::Linux, {}), nullptr));
-    // Proton: newer Wine keeps the host desktop as WINE_HOST_XDG_CURRENT_DESKTOP
-    assert(is(detect(Platform::Windows, {nullptr, nullptr, nullptr, "gamescope"}), "WINE_HOST_XDG_CURRENT_DESKTOP"));
-    assert(is(detect(Platform::Linux, {nullptr, nullptr, nullptr, "gamescope"}), nullptr));
-    assert(is(detect(Platform::Other, {"gamescope", "gamescope-0", "gamescope-0", "gamescope"}), nullptr));
-    // defaults: gaming changes only unchosen settings
-    Defaults d = defaults(true, false, false, false);
-    assert(d.fullscreen && d.pip);
-    d = defaults(true, false, true, true);  // windowed and a GamePad mode chosen before: kept
-    assert(!d.fullscreen && !d.pip);
-    d = defaults(false, false, false, false);  // a desktop: windowed, the GamePad mode stays as it is
-    assert(!d.fullscreen && !d.pip);
-    d = defaults(false, true, true, false);  // full screen as it was left
-    assert(d.fullscreen);
-    puts("gaming_mode_test: gamescope detection and start-up defaults passed");
+    using namespace gaming_mode;
+    for (auto platform : {Platform::Linux, Platform::Windows}) {
+        assert(!detect(platform, {}));
+        assert(detect(platform, {"gamescope", nullptr, nullptr}));
+        assert(detect(platform, {"steam:gamescope", nullptr, nullptr}));
+        assert(detect(platform, {nullptr, "gamescope-0", nullptr}));
+        assert(detect(platform, {nullptr, nullptr, "gamescope-0"}));
+        assert(!detect(platform, {"KDE", "wayland-0", ""}));
+    }
+    assert(detect(Platform::Windows, {nullptr, nullptr, nullptr, "gamescope"}));
+    assert(!detect(Platform::Linux, {nullptr, nullptr, nullptr, "gamescope"}));
+    assert(!detect(Platform::Other, {"gamescope", "gamescope-0", "gamescope-0"}));
+    // Steam hardware/Big Picture/compatibility flags alone are deliberately ignored.
+    unsetenv("XDG_CURRENT_DESKTOP"); unsetenv("WAYLAND_DISPLAY"); unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    unsetenv("WINE_HOST_XDG_CURRENT_DESKTOP");
+    setenv("SteamDeck", "1", 1);
+    assert(!active());
+    setenv("SteamGamepadUI", "1", 1);
+    setenv("STEAM_COMPAT_DATA_PATH", "/prefix", 1);
+    setenv("SteamOS", "1", 1);
+    unsetenv("XDG_CURRENT_DESKTOP"); unsetenv("WAYLAND_DISPLAY"); unsetenv("GAMESCOPE_WAYLAND_DISPLAY");
+    assert(!active());
+    auto first = defaults(true, gfx::kDrcWindow, false, false, false);
+    assert(first.mode == gfx::kDrcPip && first.fullscreen);
+    auto saved = defaults(true, gfx::kDrcWindow, true, false, true);
+    assert(saved.mode == gfx::kDrcWindow && !saved.fullscreen);
+    auto desktop = defaults(false, gfx::kDrcWindow, false, false, false);
+    assert(desktop.mode == gfx::kDrcWindow && !desktop.fullscreen);
+    for (int mode = 0; mode < gfx::kDrcModeCount; ++mode) {
+        auto chosen = defaults(true, mode, true, true, true);
+        assert(chosen.mode == mode && chosen.fullscreen);
+    }
+    assert(defaults(true, gfx::kDrcWindow, true, false, false).fullscreen);
+    gfx::g_mode = first.mode;
+    setenv("TPHD_DRC_MODE", "window", 1);
+    gfx::display_env_overrides();
+    assert(gfx::g_mode == gfx::kDrcWindow);
+    setenv("TPHD_DRC_MODE", "off", 1);
+    gfx::display_env_overrides();
+    assert(gfx::g_mode == gfx::kDrcOff);
+    setenv("TPHD_FULLSCREEN", "0", 1);
+    assert(!gfx::display_start_fullscreen(first.fullscreen, false));
+    setenv("TPHD_FULLSCREEN", "1", 1);
+    assert(gfx::display_start_fullscreen(false, false));
+    // Hidden runs record the full-screen decision without taking over the screen.
+    assert(!gfx::display_start_fullscreen(true, true));
+    setenv("TPHD_TEST_DRC_MODE", "0:window,4:pip", 1);
+    assert(gfx::display_test_mode(0) == gfx::kDrcWindow);
+    assert(gfx::display_test_mode(4) == gfx::kDrcPip);
+    unsetenv("TPHD_DRC_MODE");
+    gfx::g_mode = first.mode; gfx::g_shown = true; gfx::g_has_drc_window = false;
+    auto plan = gfx::display_plan(true, 1280, 720, true, 854, 480, 1280, 800, 5);
+    assert(plan.pip_on && !plan.drc_window && plan.pip.w > 0);
 }

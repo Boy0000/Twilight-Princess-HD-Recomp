@@ -2,10 +2,14 @@
 #import <AppKit/AppKit.h>
 #include <SDL3/SDL.h>
 #include "settings.h"
+#include "../shader_prebuild.h"
 #include "../../savestate.h"
 #include "../../crashrec.h"
 #include <cmath>
 #include "../../interp.h"
+#if TPHD_DECOMP
+#include "../../t60/t60.h"
+#endif
 static constexpr float scales[]={1,4.0f/3,1.5f,2};
 @interface WWVulkanStateMenu : NSObject <NSMenuDelegate>
 @end
@@ -21,8 +25,9 @@ static constexpr float scales[]={1,4.0f/3,1.5f,2};
     auto label=[&](int slot) -> NSString* {
         const auto& info=slots[slot];
         if(!info.used)return @"empty";
-        NSString* title=[NSString stringWithFormat:@"%s%s%s",info.when.c_str(),
-            info.area.empty()?"":" · ",info.area.c_str()];
+        NSString* title=[NSString stringWithFormat:@"%s%s%s%s",info.when.c_str(),
+            info.area.empty()?"":" · ",info.area.c_str(),info.portable?"":" · full"];
+        if (!info.controller.empty()) title = [title stringByAppendingFormat:@" · %s", info.controller.c_str()];
         return info.compatible?title:[title stringByAppendingString:@" (incompatible)"];
     };
     for(int slot=1;slot<=ss::kSlots;++slot){
@@ -37,7 +42,7 @@ static constexpr float scales[]={1,4.0f/3,1.5f,2};
             action:@selector(load:) keyEquivalent:@""];
         item.target=self;item.tag=slot;
         item.enabled=slots[slot].used&&slots[slot].compatible;
-        item.toolTip=slot==1?@"In game: F1 opens the settings overlay (Saves)":[NSString stringWithFormat:@"Shortcut in game: F%d",slot];
+        item.toolTip=slot==1?@"In game: Esc or F1 opens the settings overlay (Saves)":[NSString stringWithFormat:@"Shortcut in game: F%d",slot];
     }
     [menu addItem:NSMenuItem.separatorItem];  // crash recovery (crashrec.cpp)
     NSMenuItem* cr=[menu addItemWithTitle:[NSString stringWithFormat:@"Crash Recovery (automatic state every %d min)",
@@ -55,19 +60,37 @@ static constexpr float scales[]={1,4.0f/3,1.5f,2};
 @interface WWVulkanGraphicsMenu : NSObject <NSMenuItemValidation>
 @end
 @implementation WWVulkanGraphicsMenu
+- (void)rebuildShaders:(NSMenuItem*)item {
+    NSAlert* alert = [NSAlert new];
+    alert.messageText = shaderprebuild::request_rebuild() ? @"Shader cache rebuild requested" : @"Could not save the rebuild request";
+    alert.informativeText = [NSString stringWithUTF8String:shaderprebuild::setup_hint()];
+    [alert runModal];
+}
 - (void)resolution:(NSMenuItem*)i { gfxvk::set_res_scale(scales[i.tag]); }
 - (void)aniso:(NSMenuItem*)i { gfxvk::set_aniso(!gfxvk::aniso_enabled()); }
 - (void)fxaa:(NSMenuItem*)i { gfxvk::set_fxaa(!gfxvk::fxaa_enabled()); }
 - (void)filter:(NSMenuItem*)i { gfxvk::set_scale_filter((int)i.tag); }
-// frame interpolation at 60/120/240
+// 40/60/120/240: frame interpolation at that rate
 - (void)interpolation:(NSMenuItem*)i { interp::toggle_fps((int)i.tag); }
+#if TPHD_DECOMP
+// 2/4: true logic (decomp build) at that many steps per 30 Hz frame, or back to 30 fps if it is on there already
+- (void)trueLogic:(NSMenuItem*)i {
+    if(t60::requested_n()==(int)i.tag){interp::set_true_logic(1);interp::set_mode(0);}
+    else interp::set_true_logic((int)i.tag);
+}
+#endif
 - (BOOL)validateMenuItem:(NSMenuItem*)i {
     BOOL on=NO; bool available=true;
     if(i.action==@selector(resolution:))on=std::fabs(gfxvk::requested_res_scale()-scales[i.tag])<0.01f;
     if(i.action==@selector(aniso:)){on=gfxvk::aniso_enabled();available=gfxvk::graphics_feature_available(gfxvk::GraphicsFeature::Anisotropy);}
     if(i.action==@selector(fxaa:)){on=gfxvk::fxaa_enabled();available=gfxvk::graphics_feature_available(gfxvk::GraphicsFeature::FXAA);}
     if(i.action==@selector(filter:)){on=gfxvk::scale_filter()==i.tag;available=gfxvk::graphics_feature_available(gfxvk::GraphicsFeature::ScaleFilter);}
+#if TPHD_DECOMP
+    if(i.action==@selector(interpolation:))on=interp::mode()==1&&interp::fps()==i.tag&&t60::requested_n()<=1;
+    if(i.action==@selector(trueLogic:))on=t60::requested_n()==i.tag;
+#else
     if(i.action==@selector(interpolation:))on=interp::mode()==1&&interp::fps()==i.tag;
+#endif
     i.state=available&&on?NSControlStateValueOn:NSControlStateValueOff;
     return available;
 }
@@ -84,6 +107,7 @@ void install_graphics_menu(SDL_Window* window) {
     NSMenuItem* root=[[NSMenuItem alloc]initWithTitle:@"Graphics" action:nil keyEquivalent:@""];
     NSMenu* menu=[[NSMenu alloc]initWithTitle:@"Graphics"];root.submenu=menu;[bar addItem:root];
     auto add=[&](NSString* title,SEL action,NSInteger tag){NSMenuItem* i=[[NSMenuItem alloc]initWithTitle:title action:action keyEquivalent:@""];i.target=target;i.tag=tag;[menu addItem:i];};
+    add(@"Rebuild shader cache",@selector(rebuildShaders:),0);
     add(@"1920 × 1080 (1×) — R cycles",@selector(resolution:),0);
     add(@"2560 × 1440 (1.33×)",@selector(resolution:),1);
     add(@"2880 × 1620 (1.5×)",@selector(resolution:),2);
@@ -96,9 +120,14 @@ void install_graphics_menu(SDL_Window* window) {
     add(@"Scaling: Sharp",@selector(filter:),1);
     add(@"Scaling: Integer",@selector(filter:),2);
     [menu addItem:NSMenuItem.separatorItem];
+    add(@"40 FPS interpolation",@selector(interpolation:),40);
     add(@"60 FPS interpolation — 6",@selector(interpolation:),60);
     add(@"120 FPS interpolation",@selector(interpolation:),120);
     add(@"240 FPS interpolation",@selector(interpolation:),240);
+#if TPHD_DECOMP
+    add(@"60 FPS true logic",@selector(trueLogic:),2);
+    add(@"120 FPS true logic (experimental)",@selector(trueLogic:),4);
+#endif
     static WWVulkanStateMenu* stateTarget=[WWVulkanStateMenu new];
     NSMenuItem* stateRoot=[[NSMenuItem alloc]initWithTitle:@"Save States" action:nil keyEquivalent:@""];
     NSMenu* stateMenu=[[NSMenu alloc]initWithTitle:@"Save States"];

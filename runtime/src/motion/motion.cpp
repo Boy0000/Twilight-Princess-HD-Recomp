@@ -2,6 +2,7 @@
 #include "motion.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -27,8 +28,16 @@ constexpr float kMoving = 0.35f;
 
 std::mutex g_mu;
 Settings g_settings;
+std::atomic<bool> g_wants_device_sensors{false};
 bool g_aiming = false;
+bool g_mouse_look = false;  // the mouse camera turns first person itself (set_mouse_look)
 int g_gyro_controllers = 0;
+bool g_device_sensors_available = false;
+#ifdef __ANDROID__
+bool g_device_sensors_checked = false;
+#else
+bool g_device_sensors_checked = true;
+#endif
 float g_mouse_dx = 0, g_mouse_dy = 0;
 const bool g_log = getenv("TPHD_GYRO_LOG") != nullptr;  // raw samples and the aim, twice a second
 
@@ -43,8 +52,8 @@ struct Device {
     Aim logged_aim;             // aim since the last log line
     Vec3 last_gyro, last_acc;
 };
-constexpr uint64_t kNone = ~0ull, kDsuDevice = ~1ull;
-std::map<uint64_t, Device> g_devices;   // controllers (key: host device id) and the DSU slot (key kDsuDevice)
+constexpr uint64_t kNone = ~0ull, kDsuDevice = ~1ull, kPhoneDevice = ~2ull, kRemoteDevice = ~3ull;
+std::map<uint64_t, Device> g_devices;   // controllers, DSU slot and this device (distinct reserved ids)
 uint64_t g_active = kNone;              // the device that turns the virtual GamePad
 Aim g_pending;                          // the active device's aim not yet read by the game
 VirtualPad g_pad;                       // the one virtual GamePad all sources turn
@@ -54,11 +63,14 @@ Clock::time_point g_last_read{}, g_read_log_at{};
 double g_last_game_time = -1;           // TPHD_TEST_GYRO: game time of the previous read
 Aim g_read_aim;                         // aim given to the GamePad since the last log line
 float g_recalibrate_prev[2] = {};       // pad, key: held at the previous poll
-float g_stick_x = 0, g_stick_y = 0;  // the right stick, for the log
+// the right stick the game aims with: the game ignores the gyro while it is pushed (stick drift)
+bool g_stick_out = false, g_stick_logged = false;
+float g_stick_x = 0, g_stick_y = 0;
+Clock::time_point g_stick_since{};
 
 double secs(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
 std::string device_name(uint64_t id) {
-    return id == kDsuDevice ? "the Cemuhook server" : "controller " + std::to_string((unsigned long long)id);
+    return id == kPhoneDevice ? "this device" : id == kRemoteDevice ? "the iPhone GamePad" : id == kDsuDevice ? "the Cemuhook server" : "controller " + std::to_string((unsigned long long)id);
 }
 
 // a sample from `id` (g_mu held). The device the player moves turns the virtual GamePad: the active one
@@ -141,35 +153,34 @@ void apply_dsu(const Settings& s) {
     }
 }
 
-// TPHD_TEST_GYRO=from-to:yaw:pitch,... (game-time seconds, degrees per second);
-// TPHD_TEST_MOUSE=from-to:dx:dy,... (game-time seconds, mouse points per GamePad read)
+// TPHD_TEST_GYRO=from-to:yaw:pitch,... (game-time seconds, degrees per second)
 struct TestTurn { double from, to; float yaw, pitch; };
-std::vector<TestTurn> parse_turns(const char* var) {
-    std::vector<TestTurn> out;
-    const char* e = getenv(var);
-    double a, b; float y, p; int n;
-    while (e && sscanf(e, "%lf-%lf:%f:%f%n", &a, &b, &y, &p, &n) == 4) {
-        out.push_back({a, b, y, p});
-        e += n;
-        if (*e != ',') break;
-        e++;
-    }
-    if (!out.empty()) log_msg("[gyro] %s: %zu turn(s)", var, out.size());
-    return out;
-}
 const std::vector<TestTurn>& test_turns() {
-    static const std::vector<TestTurn> v = parse_turns("TPHD_TEST_GYRO");
+    static const std::vector<TestTurn> v = [] {
+        std::vector<TestTurn> out;
+        const char* e = getenv("TPHD_TEST_GYRO");
+        double a, b; float y, p; int n;
+        while (e && sscanf(e, "%lf-%lf:%f:%f%n", &a, &b, &y, &p, &n) == 4) {
+            out.push_back({a, b, y, p});
+            e += n;
+            if (*e != ',') break;
+            e++;
+        }
+        if (!out.empty()) log_msg("[gyro] TPHD_TEST_GYRO: %zu turn(s)", out.size());
+        return out;
+    }();
     return v;
 }
 
 }  // namespace
 
 const char* source_id(int s) {
-    static const char* ids[] = {"off", "controller", "cemuhook", "mouse"};
+    static const char* ids[] = {"off", "controller", "cemuhook", "mouse", "device", "auto"};
     return s >= 0 && s < kSourceCount ? ids[s] : "off";
 }
 const char* source_label(int s) {
-    static const char* labels[] = {"Off", "Controller gyro", "Cemuhook (DSU)", "Mouse (Steam Input gyro to mouse)"};
+    static const char* labels[] = {"Off", "Controller gyro", "Cemuhook (DSU)", "Mouse aiming (also Steam Input gyro to mouse)", "Device gyro (phone/tablet)",
+                                   "Automatic (the controller's, this device's while you play by touch)"};
     return s >= 0 && s < kSourceCount ? labels[s] : "Off";
 }
 int source_from_id(const std::string& id) {
@@ -192,6 +203,7 @@ std::string value_of(const Settings& s, const std::string& k) {
     if (k == "gyro.dsuSlot") return std::to_string(s.dsu_slot);
     if (k == "gyro.recenterPad") return std::to_string(s.recenter_pad);
     if (k == "gyro.recenterKey") return std::to_string(s.recenter_key);
+    if (k == "gyro.format") return std::to_string(kFormat);
     return {};
 }
 std::string to_ini(const Settings& s) {
@@ -223,6 +235,22 @@ void upgrade_from_first_release(Settings& s) {
     if (s.tuning.sensitivity_x == 1.0f) s.tuning.sensitivity_x = Tuning::kDefaultSensitivity;
     if (s.tuning.sensitivity_y == 1.0f) s.tuning.sensitivity_y = Tuning::kDefaultSensitivity;
 }
+float default_sensitivity(int source) { return source == kDevice ? 1.0f : Tuning::kDefaultSensitivity; }
+Settings from_saved(const std::vector<std::pair<std::string, std::string>>& saved) {
+    Settings s;
+    bool format = false, axis = false, x = false, y = false;
+    for (const auto& [k, v] : saved) {
+        from_kv(s, k, v);
+        format |= k == "gyro.format";
+        axis |= k == "gyro.axis";
+        x |= k == "gyro.sensitivityX";
+        y |= k == "gyro.sensitivityY";
+    }
+    if (!x) s.tuning.sensitivity_x = default_sensitivity(s.source);
+    if (!y) s.tuning.sensitivity_y = default_sensitivity(s.source);
+    if (!saved.empty() && !format && !axis && s.source != kDevice) upgrade_from_first_release(s);
+    return s;
+}
 
 Settings settings() {
     std::lock_guard lk(g_mu);
@@ -247,6 +275,7 @@ void set_settings(const Settings& in) {
         const bool dsu_changed = s.dsu_host != g_settings.dsu_host || s.dsu_port != g_settings.dsu_port || s.dsu_slot != g_settings.dsu_slot;
         if (s.tuning.axis != g_settings.tuning.axis) log_msg("[gyro] left/right: %s", axis_label(s.tuning.axis));
         g_settings = s;
+        g_wants_device_sensors.store(s.source == kDevice || s.source == kAuto, std::memory_order_relaxed);
         if (source_changed) {
             log_msg("[gyro] source: %s", source_label(s.source));
             // the virtual GamePad stays where it is (the game would see a jump otherwise)
@@ -269,11 +298,62 @@ void controller_sample(uint64_t device, uint64_t t_ns, const float gyro[3], cons
     from_sdl(gyro, accel, g, a);
     if (!t_ns) t_ns = (uint64_t)Clock::now().time_since_epoch().count();
     std::lock_guard lk(g_mu);
-    if (g_settings.source == kController) feed(device, t_ns, g, a);
+    if (g_settings.source == kController || (g_settings.source == kAuto && !touch_play())) feed(device, t_ns, g, a);
+}
+void device_sample(uint64_t t_ns, const float gyro[3], const float accel[3]) {
+    Vec3 g, a;
+    from_sdl(gyro, accel, g, a);
+    std::lock_guard lk(g_mu);
+    if (g_settings.source == kDevice || (g_settings.source == kAuto && touch_play())) feed(kPhoneDevice, t_ns, g, a);
+}
+void remote_sample(uint64_t t_ns, const float gyro[3], const float accel[3], int quarter_turns) {
+    const Vec3 gs = device_to_sdl({gyro[0], gyro[1], gyro[2]}, quarter_turns);
+    const Vec3 as = device_to_sdl({accel[0], accel[1], accel[2]}, quarter_turns);
+    const float g3[3] = {gs.x, gs.y, gs.z}, a3[3] = {as.x, as.y, as.z};
+    Vec3 g, a;
+    from_sdl(g3, a3, g, a);
+    std::lock_guard lk(g_mu);
+    if (g_settings.source == kDevice || g_settings.source == kAuto) feed(kRemoteDevice, t_ns, g, a);
+}
+void remote_reset() {
+    std::lock_guard lk(g_mu);
+    g_devices.erase(kRemoteDevice);
+    if (g_active == kRemoteDevice) { g_active = kNone; g_pending = {}; }
+}
+namespace {
+std::atomic<bool> g_touch_play{false};
+}
+void set_touch_play(bool touch) {
+    if (g_touch_play.exchange(touch) != touch) {
+        std::lock_guard lk(g_mu);
+        if (g_settings.source == kAuto) {  // the other sensors take over: no turn carried across
+            g_active = kNone;
+            g_pending = {};
+            log_msg("[gyro] automatic: %s", touch ? "this device (touch play)" : "the controller");
+        }
+    }
+}
+bool touch_play() { return g_touch_play.load(std::memory_order_relaxed); }
+int effective_source() {
+    const int s = settings().source;
+    return s == kAuto ? (touch_play() ? kDevice : kController) : s;
+}
+void device_reset() {
+    std::lock_guard lk(g_mu);
+    g_devices.erase(kPhoneDevice);
+    if (g_active == kPhoneDevice) { g_active = kNone; g_pending = {}; }
+}
+bool wants_device_sensors() {
+    return g_wants_device_sensors.load(std::memory_order_relaxed);
+}
+void set_device_sensors_available(bool available) {
+    std::lock_guard lk(g_mu);
+    g_device_sensors_available = available;
+    g_device_sensors_checked = true;
 }
 void controller_gone(uint64_t device) {
     std::lock_guard lk(g_mu);
-    if (g_devices.erase(device) && g_settings.source == kController) log_msg("[gyro] %s disconnected", device_name(device).c_str());
+    if (g_devices.erase(device) && (g_settings.source == kController || g_settings.source == kAuto)) log_msg("[gyro] %s disconnected", device_name(device).c_str());
     if (g_active == device) {
         g_active = kNone;
         g_pending = {};
@@ -281,7 +361,7 @@ void controller_gone(uint64_t device) {
 }
 bool wants_controller_sensors() {
     std::lock_guard lk(g_mu);
-    return g_settings.source == kController;
+    return g_settings.source == kController || g_settings.source == kAuto;
 }
 void set_gyro_controllers(int n) {
     std::lock_guard lk(g_mu);
@@ -295,13 +375,23 @@ int gyro_controllers() {
 
 void mouse_motion(float dx, float dy) {
     std::lock_guard lk(g_mu);
-    if (g_settings.source != kMouse || !g_aiming) return;
+    if (g_settings.source != kMouse || !g_aiming || g_mouse_look) return;
     g_mouse_dx += dx;
     g_mouse_dy += dy;
 }
 bool mouse_drives_gyro() {
     std::lock_guard lk(g_mu);
-    return g_settings.source == kMouse && g_aiming;
+    return g_settings.source == kMouse && g_aiming && !g_mouse_look;
+}
+bool game_gyro_switch(bool on) {
+    if (on) return true;
+    std::lock_guard lk(g_mu);
+    return g_settings.source == kMouse && g_aiming && !g_mouse_look;
+}
+void set_mouse_look(bool on) {
+    std::lock_guard lk(g_mu);
+    if (on && !g_mouse_look) g_mouse_dx = g_mouse_dy = 0;
+    g_mouse_look = on;
 }
 void set_aiming(bool a) {
     std::lock_guard lk(g_mu);
@@ -346,14 +436,21 @@ bool drives_gamepad() {
 
 void right_stick(float x, float y) {
     std::lock_guard lk(g_mu);
+    const auto now = Clock::now();
+    const bool out = std::sqrt(x * x + y * y) > 0.1f;  // the game's dead zone (CalcSubjectAngle)
+    if (out && !g_stick_out) g_stick_since = now;
+    if (!out) g_stick_logged = false;
+    g_stick_out = out;
     g_stick_x = x;
     g_stick_y = y;
+    if (out && g_aiming && g_settings.source != kOff && !g_stick_logged && secs(now - g_stick_since) > 2.0) {
+        g_stick_logged = true;
+        log_msg("[gyro] the right stick has rested at %.2f, %.2f for 2 s while aiming: the game ignores the gyro until "
+                "it is back within 0.1 of the centre (stick drift? raise the stick dead zone in Controls)", x, y);
+    }
 }
 
 VpadMotion vpad(bool repeat) {
-    static const std::vector<TestTurn> test_mouse = parse_turns("TPHD_TEST_MOUSE");
-    for (auto& m : test_mouse)  // as the hosts send it, before this read takes it
-        if (!repeat && mods::game_time() >= m.from && mods::game_time() < m.to) mouse_motion(m.yaw, m.pitch);
     std::lock_guard lk(g_mu);
     if (repeat) return g_last;
     const auto now = Clock::now();
@@ -376,7 +473,8 @@ VpadMotion vpad(bool repeat) {
         const float k = g_settings.mouse_degrees / kRadToDeg;
         aim = g_settings.tuning.apply({g_mouse_dx * k, -g_mouse_dy * k});
         g_mouse_dx = g_mouse_dy = 0;
-    } else if (g_settings.source == kController || g_settings.source == kCemuhook) {
+    } else if (g_settings.source == kController || g_settings.source == kCemuhook || g_settings.source == kDevice ||
+               g_settings.source == kAuto) {
         aim = g_settings.tuning.apply(g_pending);
         g_pending = {};
         auto it = g_devices.find(g_active);
@@ -400,20 +498,39 @@ VpadMotion vpad(bool repeat) {
 }
 
 std::string status() {
+    std::string stick;
+    {
+        std::lock_guard lk(g_mu);
+        if (g_aiming && g_stick_out && g_settings.source != kOff)
+            stick = " The right stick is pushed: the game ignores the gyro until it is released.";
+    }
     if (settings().source == kCemuhook) {  // (g_dsu_mu without g_mu: see apply_dsu)
         std::lock_guard dl(g_dsu_mu);
-        return (g_dsu ? "Cemuhook: " + g_dsu->status() + "." : "Cemuhook: off.");
+        return (g_dsu ? "Cemuhook: " + g_dsu->status() + "." : "Cemuhook: off.") + stick;
     }
     std::lock_guard lk(g_mu);
-    switch (g_settings.source) {
+    const int source = g_settings.source == kAuto ? (touch_play() ? kDevice : kController) : g_settings.source;
+    switch (source) {
+    case kDevice:
     case kController: {
         auto it = g_devices.find(g_active);
         if (it != g_devices.end() && secs(Clock::now() - it->second.seen) < 1.0)
-            return (it->second.fusion.calibrated() ? "Receiving motion." : "Receiving motion; calibrating (rest the controller for a second).");
+            return (it->second.fusion.calibrated() ? "Receiving motion." :
+                    source == kDevice ? "Receiving motion; calibrating (rest the device for a second)."
+                                                 : "Receiving motion; calibrating (rest the controller for a second).") + stick;
+        if (source == kDevice && !g_device_sensors_checked)
+            return "Close settings to start this device’s motion sensors.";
+        if (source == kDevice)
+            return g_device_sensors_available ? "Device gyro ready; no motion yet (or app is in the background)."
+#ifdef __APPLE__
+                                              : "No device gyro on this host: connect the iPhone GamePad (Controls > iPhone GamePad).";
+#else
+                                              : "No device gyro and accelerometer available on this host.";
+#endif
         return g_gyro_controllers ? "A controller with a gyro is connected, no motion yet."
                                   : "No connected controller has a gyro (or this host cannot read it).";
     }
-    case kMouse: return (g_aiming ? "The game aims: the mouse turns the GamePad." : "Mouse gyro waits for the game to aim.");
+    case kMouse: return (g_aiming ? "The game aims: the mouse turns the GamePad." : "Mouse gyro waits for the game to aim.") + stick;
     default: return "Gyro off: the GamePad lies still.";
     }
 }

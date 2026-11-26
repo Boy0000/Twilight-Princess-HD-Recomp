@@ -1,10 +1,3 @@
-// SteamOS Gaming Mode (and any gamescope session): Steam shows one window at a time, scaled to the screen.
-// A game that opens a 1920x1080 window there gets it letterboxed on a 16:10 handheld (Legion Go, Steam
-// Deck): the picture can't fill the screen, whatever the aspect setting. In a gamescope session the TV
-// window therefore starts full screen (the screen's own size and shape, so "Match window" and 16:10 fill
-// it) and the GamePad picture goes into the TV window (picture-in-picture), unless those were chosen in
-// the settings before (gfx/vulkan/overlay_sdl.cpp load_saved_options). Ported from upstream (ZeldaWWHDRecomp
-// e10e7bd7, gaming_mode.h).
 #pragma once
 #include <cstdlib>
 #include <string_view>
@@ -12,16 +5,19 @@
 namespace gaming_mode {
 enum class Platform { Linux, Windows, Other };
 struct Environment {
-    const char* desktop = nullptr;            // XDG_CURRENT_DESKTOP ("gamescope" in Gaming Mode)
-    const char* wayland = nullptr;            // WAYLAND_DISPLAY (gamescope-0)
-    const char* gamescope_wayland = nullptr;  // GAMESCOPE_WAYLAND_DISPLAY (set for games gamescope starts)
-    const char* wine_host_desktop = nullptr;  // newer Wine: the host's XDG_CURRENT_DESKTOP (Proton)
+    const char* desktop = nullptr;
+    const char* wayland = nullptr;
+    const char* gamescope_wayland = nullptr;
+    const char* wine_host_desktop = nullptr;
 };
-// Which variable shows a gamescope session, or nullptr. Hardware, Big Picture and compatibility-prefix
-// flags do not identify the compositor, so they are not used.
+// Proton inherits the Unix environment. Wine retains GAMESCOPE_WAYLAND_DISPLAY;
+// newer Wine prefixes XDG_* with WINE_HOST_ and filters WAYLAND_DISPLAY.
+// Hardware, Big Picture and compatibility-prefix flags do not identify a compositor.
 inline const char* detect(Platform platform, Environment env) {
     if (platform == Platform::Other) return nullptr;
-    auto contains = [](const char* v) { return v && std::string_view(v).find("gamescope") != std::string_view::npos; };
+    auto contains = [](const char* v) {
+        return v && std::string_view(v).find("gamescope") != std::string_view::npos;
+    };
     if (contains(env.desktop)) return "XDG_CURRENT_DESKTOP";
     if (platform == Platform::Windows && contains(env.wine_host_desktop)) return "WINE_HOST_XDG_CURRENT_DESKTOP";
     if (contains(env.wayland)) return "WAYLAND_DISPLAY";
@@ -31,7 +27,7 @@ inline const char* detect(Platform platform, Environment env) {
 inline const char* reason() {
 #if defined(__ANDROID__)
     constexpr auto platform = Platform::Other;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(TPHD_TEST_GAMESCOPE)
     constexpr auto platform = Platform::Linux;
 #elif defined(_WIN32)
     constexpr auto platform = Platform::Windows;
@@ -42,13 +38,11 @@ inline const char* reason() {
                              std::getenv("GAMESCOPE_WAYLAND_DISPLAY"), std::getenv("WINE_HOST_XDG_CURRENT_DESKTOP")});
 }
 inline bool active() { return reason() != nullptr; }
-
-// The start-up choices: a gaming session changes only what was never chosen (no saved value).
-struct Defaults {
-    bool fullscreen;
-    bool pip;  // the GamePad picture in the TV window
-};
-inline Defaults defaults(bool gaming, bool fullscreen_saved, bool fullscreen_chosen, bool mode_chosen) {
-    return {fullscreen_chosen ? fullscreen_saved : gaming, gaming && !mode_chosen};
+// Mode indices are the display_modes.h order: Window=0, PiP=1.
+struct Defaults { int mode; bool fullscreen; };
+inline Defaults defaults(bool gaming, int mode, bool mode_chosen, bool fullscreen,
+                         bool fullscreen_chosen) {
+    return {gaming && !mode_chosen ? 1 : mode,
+            gaming && !fullscreen_chosen ? true : fullscreen};
 }
-}  // namespace gaming_mode
+}

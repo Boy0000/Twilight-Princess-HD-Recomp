@@ -10,15 +10,16 @@
 //   Metal                                                   default
 // If Vulkan cannot start (no Vulkan loader / MoltenVK / suitable device), the game starts with Metal
 // and says why (log, window title, a sheet on the TV window).
+// A platform port can add its own renderer as Api::Platform (renderer_ext.h).
 #pragma once
 #include <cstdint>
 #include <string>
 
 namespace render {
 
-enum class Api : int { Metal = 0, Vulkan = 1 };
-const char* api_name(Api a);      // "Metal", "Vulkan"
-const char* api_key(Api a);       // "metal", "vulkan" (setting / command line value)
+enum class Api : int { Metal = 0, Vulkan = 1, Platform = 2 };
+const char* api_name(Api a);      // "Metal", "Vulkan", the platform backend's name
+const char* api_key(Api a);       // "metal", "vulkan", its key (setting / command line value)
 bool compiled(Api a);             // built into this executable
 bool can_choose();                // more than one renderer built in (the Graphics menu offers the choice)
 
@@ -34,8 +35,9 @@ struct Backend {
     void (*clear_depth_stencil)(const uint32_t* regs, uint32_t depthBuffer, float depth, uint32_t stencil, uint32_t flags);
     void (*copy_surface)(uint32_t src, uint32_t srcMip, uint32_t srcSlice, uint32_t dst, uint32_t dstMip, uint32_t dstSlice);
     void (*copy_to_scan)(uint32_t colorBuffer, uint32_t target);
-    void (*peek_z)(const uint32_t* p, uint32_t n);  // depth image, then x, y, key per point (peekz.cpp); may be null
     void (*swap)();
+    void (*peek_z)(const uint32_t* p, uint32_t n);  // depth image, then x, y, key per point (peekz.cpp); may be null
+    void (*peek_retire)();         // complete submitted depth-peek copies now (render thread, while idle)
     void (*set_frame_aspect)(float a);
     uint64_t (*frames_completed)();
     void (*with_autorelease_pool)(void (*fn)());
@@ -62,6 +64,35 @@ struct Backend {
     // the GPU for reports (performance report header): name, and for Vulkan the driver and Vulkan
     // version; "" before the renderer started
     std::string (*device)();
+    // optional, null for Metal and Vulkan (a platform backend, renderer_ext.h):
+    // GX2DrawDone for a save state: a full wait for the idle GPU. Null: wait_idle does that.
+    void (*gpu_idle)();
+    // the bits of a register that can change this renderer's shader key (true: `mask` is set; mask 0:
+    // none); false: every change of a shader-relevant register counts. Null: as Metal / Vulkan.
+    bool (*shader_key_mask)(uint32_t reg, uint32_t& mask);
+    // optional (null: frames are presented when they are swapped), render thread: even frame
+    // delivery (interp_pacing.h EvenSchedule). The next swap's intended frame interval (ns; 0: none)
+    // and whether it is an in-between frame; the steady-clock time (ns) a held frame is due (0:
+    // none); present a held frame whose time has come.
+    void (*set_present_interval)(uint32_t ns, bool hold);
+    int64_t (*present_due)();
+    void (*service_present)();
+    // optional: the game starts drawing its sky clouds (drawVrkumo, cloud_proto.cpp) into the sky
+    // buffer, whose pass is the open one; `seq` names the cloud snapshot. Draws the horizon-haze grade.
+    void (*sky_clouds_begin)(const uint32_t* regs, uint32_t seq);
+    // optional, render thread, 60 fps (generated) (framegen.h; Vulkan: gfx/vulkan/reproj.cpp): the
+    // frame's camera (OP_FRAMEGEN_CAMERA payload). Only called while framegen::requested().
+    void (*framegen_camera)(const uint32_t* words, uint32_t n);
+    // optional, render thread: a layout root about to be drawn into the colour target at `colorBase`
+    // (guest width x height) with the depth buffer at `depthBase` bound (OP_HUD_LAYOUT). The first one
+    // on the TV picture ends its scene: 60 fps (generated) copies it aside, FXAA smooths it there
+    // (fxaa_before_hud). Only called while hud_layout::marked() (hud_layout.h).
+    void (*hud_layout)(uint32_t colorBase, uint32_t width, uint32_t height, uint32_t depthBase);
+    // Optional: bracket ONLY P_BgPattern_00 DrawSelf. Duplicate its original GPU
+    // draws into an isolated transparent backdrop; never redirect or alter the
+    // original draw. Source target recognition and texture lifetime are backend-owned.
+    // Markers execute in command order, including cached display-list replay.
+    void (*gamepad_backdrop_scope)(const uint32_t* regs, bool begin) = nullptr;
 };
 enum Feature : int { kFeatureAniso, kFeatureFXAA, kFeatureScaleFilter, kFeatureCapture,
                      kFeatureShaderHeadStart, kFeatureLodBias };
@@ -85,6 +116,7 @@ void run_main_loop();
 
 Api active();
 inline bool vulkan() { return g_backend && g_backend->api == Api::Vulkan; }
+inline bool platform() { return g_backend && g_backend->api == Api::Platform; }
 Api requested();                  // what was asked for at start-up (differs from active() after a fallback)
 std::string fallback_reason();    // why the requested renderer did not start ("" if it did)
 Api preferred();                  // saved setting: the renderer the next start uses
@@ -92,6 +124,9 @@ void set_preferred(Api a);        // save the setting (Graphics > Renderer)
 bool restart_pending();           // the setting was changed this session to another renderer than the active one
 // relaunch the game with the saved choice (Graphics > Renderer > Restart now); returns on failure
 bool restart();
+// restart() can relaunch on this platform (not on Windows, which has no exec, nor on Android,
+// where the app process cannot re-exec itself)
+bool can_restart();
 
 // ---- dispatch
 inline void draw(const uint32_t* regs, uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr,
@@ -108,6 +143,10 @@ inline void copy_surface(uint32_t src, uint32_t srcMip, uint32_t srcSlice, uint3
 inline void copy_to_scan(uint32_t cb, uint32_t target) { g_backend->copy_to_scan(cb, target); }
 inline void peek_z(const uint32_t* p, uint32_t n) { if (g_backend->peek_z) g_backend->peek_z(p, n); }
 inline void swap() { g_backend->swap(); }
+inline void set_present_interval(uint32_t ns, bool hold) { if (g_backend->set_present_interval) g_backend->set_present_interval(ns, hold); }
+inline int64_t present_due() { return g_backend->present_due ? g_backend->present_due() : 0; }
+inline void service_present() { if (g_backend->service_present) g_backend->service_present(); }
+inline void peek_retire() { if (g_backend->peek_retire) g_backend->peek_retire(); }
 inline void set_frame_aspect(float a) { g_backend->set_frame_aspect(a); }
 inline uint64_t frames_completed() { return g_backend->frames_completed(); }
 inline void with_autorelease_pool(void (*fn)()) { g_backend->with_autorelease_pool(fn); }
@@ -115,6 +154,7 @@ inline void set_tv_format(uint32_t f, bool tv) { g_backend->set_tv_format(f, tv)
 inline void invalidate(uint32_t flags, uint32_t addr, uint32_t size) { g_backend->invalidate(flags, addr, size); }
 inline void guest_flush() { g_backend->guest_flush(); }
 inline void wait_idle() { g_backend->wait_idle(); }
+inline void gpu_idle() { if (g_backend->gpu_idle) g_backend->gpu_idle(); else g_backend->wait_idle(); }
 inline void write_back() { if (g_backend->write_back) g_backend->write_back(); }
 inline void ss_reset() { g_backend->ss_reset(); }
 uint64_t frame_count();  // 0 before the renderer started
@@ -126,8 +166,42 @@ inline float res_scale() { return g_backend->res_scale(); }
 inline void set_res_scale(float f) { g_backend->set_res_scale(f); }
 inline bool aniso() { return g_backend->aniso(); }
 inline void set_aniso(bool v) { g_backend->set_aniso(v); }
+// Bloom intensity multiplier: 0 off, 1 original, 2 double. Shared by both renderers.
+float bloom_strength();
+void set_bloom_strength(float strength);
+// Tall grass draw distance (Vulkan): patches farther than this from the camera are not drawn; 0 draws all, as the original.
+int grass_distance();
+void set_grass_distance(int distance);
+// Horizon haze, the pale band low in the sky: 1 original, 0 removed (a deeper blue sky). Shared by both
+// renderers; below 1 the sky-cloud hook (cloud_proto.cpp) is active.
+float horizon_haze();
+// Cloud shadows on the sea, islands and characters (off: the original game). TPHD_CLOUD_SHADOWS=1.
+bool cloud_shadows();
+// Cloud style: 0 Original (the game's own clouds), 1 Toon clouds (Lite), 2 Toon clouds (High). TPHD_CLOUD_STYLE.
+int cloud_style();
+void set_cloud_style(int style);
+void set_cloud_shadows(bool on);
+// Full-size torchlight: the half-size point-light buffer at the screen's resolution, so lit objects get no
+// blocky, flickering outlines (on by default, off on Android; off: the original game). TPHD_FULL_LIGHT=0|1.
+// gfx/area_sample.h.
+bool full_light();
+void set_full_light(bool on);
+// Sharper text: the game's glyphs keep crisp edges at internal resolutions above 1x instead of being
+// magnified soft (on by default; no change at 1x; off: the original game). TPHD_SHARP_TEXT=0|1. gfx/sharp_text.h.
+bool sharp_text();
+void set_sharp_text(bool on);
+void set_horizon_haze(float haze);
+// The bloom extract shader's remapped[2].z is cThresholdParam.z (intensity).
+void scale_bloom_uniforms(void* remapped, size_t size);
 inline bool fxaa() { return g_backend->fxaa(); }
 inline void set_fxaa(bool v) { g_backend->set_fxaa(v); }
+// FXAA (#587): with it on, the TV picture's scene is smoothed at the first HUD layout drawn into it
+// (OP_HUD_LAYOUT, hud_layout.h), so the HUD and text stay sharp, and the window composition does not
+// smooth that picture again; a picture without a HUD layout (cutscenes, title 2D) is smoothed when
+// it is shown, as before. TPHD_FXAA_HUD=1 (read once): the old way, FXAA over the whole picture
+// when it is shown.
+bool fxaa_over_hud();
+inline bool fxaa_before_hud() { return g_backend && g_backend->fxaa && g_backend->fxaa() && !fxaa_over_hud(); }
 inline bool feature_available(Feature f) { return g_backend->feature_available(f); }
 inline std::string device() { return g_backend && g_backend->device ? g_backend->device() : std::string(); }
 

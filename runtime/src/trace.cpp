@@ -7,7 +7,10 @@
 #include <unistd.h>
 #endif
 
+#include <chrono>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "runtime.h"
@@ -36,7 +39,78 @@ static uint32_t g_watch_val = 0;
 static uint32_t g_watch_r3 = 0;
 static std::atomic<int> g_watch_r3_count{0};
 
+void guest_capture_enter(uint32_t addr);  // guest_capture.cpp (TPHD_GUEST_CAPTURE, debug only)
+#if TPHD_DECOMP
+void scalable_font_guard_enter(uint32_t addr);  // scalable_font_hooks.cpp (TPHD_FONT_GUARD, decomp build)
+static bool g_font_guard = false;
+#endif
+#ifdef TPHD_WRITE_WATCH
+void tphd_ww_enter(uint32_t addr);  // guest_write_watch.cpp (diagnostic build)
+#endif
+#if TPHD_DECOMP
+// TPHD_HOSTRT_TRACE=<file> (decomp build only): entry counts (and up to 8 distinct return addresses) of the port-owned guest
+// runtime (GHS C/C++ runtime, nn static wrappers; tools/host_runtime/inventory.py), rewritten every 2 s
+// because test runs leave with _Exit. Only these ranges are counted; nothing else is traced.
+namespace hostrt {
+struct Range { uint32_t lo, hi; };
+constexpr Range kRanges[] = {{0x0286C590u, 0x0286DB50u}, {0x028EA038u, 0x028F626Cu}};
+constexpr uint32_t kSlots0 = (0x0286DB50u - 0x0286C590u) / 4, kSlots1 = (0x028F626Cu - 0x028EA038u) / 4;
+std::atomic<uint64_t> g_count[kSlots0 + kSlots1];
+std::atomic<uint32_t> g_lr[kSlots0 + kSlots1][8];
+bool g_on = false, g_only = false;
+static inline int slot(uint32_t a) {
+    if (a - kRanges[0].lo < kRanges[0].hi - kRanges[0].lo) return (int)((a - kRanges[0].lo) / 4);
+    if (a - kRanges[1].lo < kRanges[1].hi - kRanges[1].lo) return (int)(kSlots0 + (a - kRanges[1].lo) / 4);
+    return -1;
+}
+static uint32_t addr_of(int i) { return i < (int)kSlots0 ? kRanges[0].lo + 4 * i : kRanges[1].lo + 4 * (i - kSlots0); }
+static void enter(uint32_t a) {
+    int i = slot(a);
+    if (i < 0) return;
+    g_count[i].fetch_add(1, std::memory_order_relaxed);
+    Cpu* c = threads::current();
+    uint32_t lr = c ? c->lr : 0;
+    for (auto& e : g_lr[i]) {
+        uint32_t v = e.load(std::memory_order_relaxed);
+        if (v == lr) break;
+        if (v == 0) { uint32_t z = 0; if (e.compare_exchange_strong(z, lr) || z == lr) break; }
+    }
+}
+static void writer(std::string path) {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::string tmp = path + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) continue;
+        for (int i = 0; i < (int)(kSlots0 + kSlots1); i++) {
+            uint64_t n = g_count[i].load(std::memory_order_relaxed);
+            if (!n) continue;
+            fprintf(f, "%08X\t%llu\t", addr_of(i), (unsigned long long)n);
+            for (auto& e : g_lr[i]) if (uint32_t v = e.load()) fprintf(f, "%08X,", v);
+            fputc('\n', f);
+        }
+        fclose(f);
+        rename(tmp.c_str(), path.c_str());
+    }
+}
+}  // namespace hostrt
+#endif
+
 extern "C" void ppc_trace_enter(uint32_t addr) {
+#if TPHD_DECOMP
+    if (hostrt::g_on) {
+        hostrt::enter(addr);
+        if (hostrt::g_only) return;
+    }
+#endif
+    static const bool guest_capture = getenv("TPHD_GUEST_CAPTURE") != nullptr;
+#ifdef TPHD_WRITE_WATCH
+    tphd_ww_enter(addr);  // before the capture hook: its report must see the state up to this entry
+#endif
+    if (guest_capture) guest_capture_enter(addr);
+#if TPHD_DECOMP
+    if (g_font_guard) scalable_font_guard_enter(addr);
+#endif
     if (g_watch_r3) {
         Cpu* c = threads::current();
         if (c && c->r[3] == g_watch_r3 && g_watch_r3_count++ < 3000) {
@@ -62,6 +136,16 @@ extern "C" void ppc_trace_enter(uint32_t addr) {
                     for (uint32_t k = 0; k < 32; k += 4) n += snprintf(line + n, sizeof line - n, " %08X", ld32(base + o + k));
                     log_msg("%s", line);
                 }
+            }
+            if (const char* e = getenv("TPHD_WATCH_STR")) {  // "reg": the C string at r<reg> (e.g. a sound's name)
+                const uint32_t at = c->r[(unsigned)atoi(e) & 31];
+                char text[64] = {};
+                for (uint32_t k = 0; at && k + 1 < sizeof text; k++) {
+                    const char ch = (char)ld8(at + k);
+                    if (!ch || ch < 0x20 || ch > 0x7E) break;
+                    text[k] = ch;
+                }
+                log_msg("[watch]   \"%s\"", text);
             }
             if (const char* e = getenv("TPHD_WATCH_EXPR")) {  // "reg+off": print ld32(r<reg> + off)
                 unsigned reg = 0, off = 0;
@@ -96,6 +180,15 @@ static void on_usr1(int) {
 }
 
 __attribute__((constructor)) static void trace_init() {
+#if TPHD_DECOMP
+    if (const char* p = getenv("TPHD_HOSTRT_TRACE")) {
+        hostrt::g_on = true;
+        g_ppc_trace = 1;
+        hostrt::g_only = !getenv("TPHD_WATCH_R3") && !getenv("TPHD_WATCH") && !getenv("TPHD_NAN_PROBE") &&
+                         !getenv("TPHD_TRACE_FUNCS") && !getenv("TPHD_GUEST_CAPTURE");
+        std::thread(hostrt::writer, std::string(p)).detach();
+    }
+#endif
     if (const char* w = getenv("TPHD_WATCH_R3")) { g_watch_r3 = (uint32_t)strtoul(w, nullptr, 16); g_ppc_trace = 1; }
     if (const char* w = getenv("TPHD_WATCH")) {
         g_watch = (uint32_t)strtoul(w, nullptr, 16);
@@ -107,6 +200,14 @@ __attribute__((constructor)) static void trace_init() {
         g_ppc_trace = 1;
     }
     if (getenv("TPHD_NAN_PROBE")) g_ppc_trace = 1;
+    // traps when any function of the replaced scalable font module runs (scalable_font.h). The decomp build
+    // only: the normal build runs the game's own font module, so there is nothing to guard or log there.
+#if TPHD_DECOMP
+    if (getenv("TPHD_FONT_GUARD")) { g_font_guard = true; g_ppc_trace = 1; }
+#else
+    if (getenv("TPHD_FONT_GUARD") || getenv("TPHD_FONT_LOG"))
+        fputs("[font] TPHD_FONT_GUARD / TPHD_FONT_LOG only apply to the decomp build; this build runs the game's own font module\n", stderr);
+#endif
     if (getenv("TPHD_TRACE_FUNCS")) {
         g_ppc_trace = 1;
 #ifndef _WIN32

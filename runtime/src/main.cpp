@@ -11,8 +11,15 @@
 #include <sys/stat.h>
 #endif
 #include <ctime>
+#include <mutex>
+#include <csignal>
 #include <filesystem>
+#include "guest_addr.h"
+#include "mods/mod_hash.h"
 #include "platform/host.h"
+#include "platform/appimage_notice.h"
+#include "platform/start_folder.h"
+#include "savestate.h"
 #ifdef _WIN32
 #include <timeapi.h>
 #endif
@@ -20,8 +27,20 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
+#include <algorithm>
+#include <deque>
 
 #include "gfx/renderer.h"
+#include "gfx/shader_prebuild.h"
+#include "gfx/gamepad_backdrop_options.h"
+#if defined(__APPLE__) && defined(TPHD_HAS_METAL)
+#include "gfx/player_question.h"
+#endif
+#include "overlay/hostui.h"
+#include "render_prof.h"
+#include "background_shaders.h"
 #include "mods/cemu_pack.h"
 #include "mods/content.h"
 #include "gx2/gx2.h"
@@ -29,12 +48,21 @@
 #include "report_header.h"
 #include "crash_addr.h"
 #include "build_info.h"
+#include "pipeline_runtime_identity.h"
+extern "C" unsigned g_mod_hook_count;  // mods/guest_mods.cpp: set by a game-code build with code-mod support
+#ifdef TPHD_DECOMP
+#endif
 #include "crashrec.h"
+#include "crash_context.h"
+#include "crash_memory.h"
 #include "input.h"
 #include "mods/packages.h"
 #include "mods/prompt_messages.h"
 #include "button_prompts.h"
 #include "runtime.h"
+#if defined(TPHD_SDL_HOST) && !defined(__ANDROID__)
+#include <SDL3/SDL_messagebox.h>
+#endif
 #ifdef __ANDROID__
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>  // main() becomes SDL_main, called by SDLActivity
@@ -42,7 +70,11 @@ namespace interp { void set_mode(int); }
 #endif
 
 #ifdef TPHD_HAS_VULKAN
-namespace gfxvk { int renderer_smoke_test(); }
+namespace gfxvk { int renderer_smoke_test(); int warm_headstart_shaders(); }
+#ifdef __ANDROID__
+namespace gfxvk { int android_display_smoke_test(); }
+namespace gx2 { void shutdown_vulkan_caches(); }
+#endif
 #endif
 #ifdef TPHD_HAS_METAL
 int gfx_headstart_warm();  // gfx/shader_headstart.mm
@@ -57,14 +89,24 @@ void mem_init_data_imports(uint32_t alloc_slot, uint32_t alloc_ex_slot, uint32_t
 // captures/crash-<time>.log (registers, guest return chain, host backtrace, crash recovery's
 // automatic state, the last log lines). Only write() and preformatted text after the crash.
 static int g_crash_fd = -1;
-static void crash_out(int fd, const char* s, size_t n) {
+static void crash_raw(int fd, const char* s, size_t n) {
     if (write(2, s, n) < 0) {}
     if (fd >= 0 && write(fd, s, n) < 0) {}
 }
-static void crash_log_only(int fd, const char* s, size_t n) {
+static void crash_log_raw(int fd, const char* s, size_t n) {
     if (fd >= 0 && write(fd, s, n) < 0) {}
 }
+static void crash_out(int fd, const char* s, size_t n) { crash_context::redact(fd, {s,n}, crash_raw); }
+static void crash_log_only(int fd, const char* s, size_t n) { crash_context::redact(fd, {s,n}, crash_log_raw); }
+#ifdef TPHD_HAS_VULKAN
+extern "C" void tphd_compile_journal_on_crash() __attribute__((weak));  // gfx/vulkan/compile_journal.cpp
+#endif
+
 static void crash_handler(int sig, siginfo_t* si, void* uctx) {
+    // a crash while compiling a shader or pipeline: noted so the next start leaves it out (compile_journal.h)
+#ifdef TPHD_HAS_VULKAN
+    if (tphd_compile_journal_on_crash) tphd_compile_journal_on_crash();
+#endif
     uintptr_t a = (uintptr_t)si->si_addr;
     uintptr_t base = (uintptr_t)PPC_MEM_BASE;
     char path[96];
@@ -101,6 +143,7 @@ static void crash_handler(int sig, siginfo_t* si, void* uctx) {
         crash_out(fd, line, n);
     }
     Cpu* c = threads::current();
+    crash_memory::note(fd, crash_out, c ? c->r : nullptr);
     if (c) {
         n = snprintf(buf, sizeof buf, "  guest lr=%08X ctr=%08X cr=%08X\n", c->lr, c->ctr, ppc_mfcr(c));
         crash_out(fd, buf, n);
@@ -122,7 +165,9 @@ static void crash_handler(int sig, siginfo_t* si, void* uctx) {
         crash_out(fd, "\n", 1);
     }
     crash_addr::host_backtrace(fd, crash_out, uctx);
+    crash_context::note(fd, crash_out);
     crashrec::crash_note(fd, crash_out);
+    exception_report::note(fd, crash_out);
     if (fd >= 0) {
         crash_log_only(fd, "\n--- last log lines ---\n", 24);
         log_ring_write(fd, crash_log_only);
@@ -151,15 +196,18 @@ static void install_crash_handler() {
     sigaction(SIGBUS, &sa, nullptr);
     sigaction(SIGILL, &sa, nullptr);
     sigaction(SIGFPE, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
     crash_addr::prime();
 }
 
 #else
-static void win_crash_out(int fd, const char* s, size_t n) {
+static void win_crash_raw(int fd, const char* s, size_t n) {
     fwrite(s, 1, n, stderr);
     if (fd >= 0) _write(fd, s, (unsigned)n);
 }
-static void win_crash_log_only(int fd, const char* s, size_t n) { if (fd >= 0) _write(fd, s, (unsigned)n); }
+static void win_crash_log_raw(int fd, const char* s, size_t n) { if (fd >= 0) _write(fd, s, (unsigned)n); }
+static void win_crash_out(int fd, const char* s, size_t n) { crash_context::redact(fd, {s,n}, win_crash_raw); }
+static void win_crash_log_only(int fd, const char* s, size_t n) { crash_context::redact(fd, {s,n}, win_crash_log_raw); }
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ex) {
     auto code=ex->ExceptionRecord->ExceptionCode;
     std::error_code ec; std::filesystem::create_directories("captures",ec);
@@ -187,14 +235,27 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ex) {
         line[n++]='\n'; win_crash_out(fd,line,n);
     }
     if(Cpu* c=threads::current()){n=snprintf(buf,sizeof buf,"guest lr=%08X ctr=%08X\n",c->lr,c->ctr); win_crash_out(fd,buf,n);}
+    Cpu* diagnostic_cpu=threads::current();
+    crash_memory::note(fd,win_crash_out,diagnostic_cpu ? diagnostic_cpu->r : nullptr);
     crash_addr::host_backtrace(fd,win_crash_out,ex->ContextRecord);
+    crash_context::note(fd,win_crash_out);
     crashrec::crash_note(fd,win_crash_out);
+    exception_report::note(fd,win_crash_out);
     if(fd>=0){win_crash_log_only(fd,"\n--- last log lines ---\n",24); log_ring_write(fd,win_crash_log_only); _close(fd); fprintf(stderr,"[crash] wrote %s\n",path);}
     if(g_ppc_trace) { FILE* f=fopen("trace_dump.txt","w"); if(f){trace_dump(f,3000);fclose(f);} }
     input::stop_rumble_now();  // controllers keep their last motor level after the process (issue #35)
     return EXCEPTION_EXECUTE_HANDLER;
 }
-static void install_crash_handler() { SetUnhandledExceptionFilter(crash_handler); crash_addr::prime(); }
+static void abort_handler(int) {
+    // CRT abort is not an SEH fault; route it through our existing Windows crash writer.
+    RaiseException(0x40000015u /* STATUS_FATAL_APP_EXIT */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    _exit(134);
+}
+static void install_crash_handler() {
+    SetUnhandledExceptionFilter(crash_handler);
+    std::signal(SIGABRT, abort_handler);
+    crash_addr::prime();
+}
 #endif
 static void init_data_imports() {
     uint32_t alloc = 0, alloc_ex = 0, free_ = 0;
@@ -213,6 +274,27 @@ static void init_data_imports() {
 
 // Portable mode (portable.txt next to the executable, see host::portable_user_dir): the macOS paths
 // that do not go through host::config_dir() get their existing overrides pointed into the folder.
+// save_folder.h asks the player at start-up (two saves, another computer playing): a message box
+// on the SDL host, a native alert on the macOS app (AppKit host, gfx/player_question.mm); elsewhere,
+// and in test runs, each question takes its safe answer.
+static int ask_player(const std::string& title, const std::string& text, const std::vector<std::string>& buttons) {
+#if defined(__APPLE__) && defined(TPHD_HAS_METAL) && !defined(TPHD_SDL_HOST)
+    return gfx::ask_player_alert(title, text, buttons);
+#elif defined(TPHD_SDL_HOST) && !defined(__ANDROID__)
+    const char* hidden = getenv("TPHD_HIDDEN_WINDOWS");
+    if (hidden && *hidden && strcmp(hidden, "0") != 0) return -1;
+    std::vector<SDL_MessageBoxButtonData> data;
+    for (size_t i = 0; i < buttons.size(); i++)
+        data.push_back({i == 0 ? (Uint32)SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0u, int(i), buttons[i].c_str()});
+    const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, nullptr, title.c_str(), text.c_str(), int(data.size()), data.data(), nullptr};
+    int choice = -1;
+    return SDL_ShowMessageBox(&box, &choice) ? choice : -1;
+#else
+    (void)title; (void)text; (void)buttons;
+    return -1;
+#endif
+}
+
 static void apply_portable_mode() {
     if (!host::portable()) return;
     const std::string u = host::portable_user_dir();
@@ -229,7 +311,6 @@ static void apply_portable_mode() {
     set("TPHD_STATE_DIR", u + "/states");
 #ifdef __APPLE__
     set("TPHD_DISPLAY_SETTINGS", u + "/display.plist");
-    set("TPHD_SHADER_CACHE", u + "/shaders.bin");
 #endif
 }
 
@@ -247,7 +328,165 @@ static void default_vulkan_cpu_paths() {
     }
 }
 
+// captures/tphd.log: the whole log of this run (the previous run's is kept as tphd-previous.log), so
+// players can attach it to an issue; on Windows the console output of the game is otherwise lost.
+// User paths are redacted as in crash logs. TPHD_LOG_FILE=<path> writes elsewhere, =0 turns it off
+// (Android: on by default). The file stops at 64 MiB.
+static int g_log_fd = -1;
+static size_t g_log_bytes = 0;
+static constexpr size_t kLogFileMax = 64u << 20;
+static void log_file_raw(int fd, const char* s, size_t n) {
+#ifdef _WIN32
+    if (fd >= 0) _write(fd, s, (unsigned)n);
+#else
+    if (fd >= 0 && write(fd, s, n) < 0) {}
+#endif
+}
+static void log_file_line(int fd, const char* s, size_t n) {
+    crash_context::redact(fd, {s, n}, log_file_raw);
+    if (n == 0 || s[n - 1] != '\n') log_file_raw(fd, "\n", 1);
+}
+static void log_file_sink(const char* s, size_t n) {
+    if (g_log_fd < 0 || g_log_bytes > kLogFileMax) return;
+    log_file_line(g_log_fd, s, n);
+    g_log_bytes += n + 1;
+    if (g_log_bytes > kLogFileMax) {
+        static const char note[] = "[log] the log file reached 64 MiB; later lines go to the console only\n";
+        log_file_raw(g_log_fd, note, sizeof note - 1);
+    }
+}
+// Crash backtraces name the game function of an address in game code (crash_addr.h): the compiled
+// functions' host entries, sorted, with their game addresses. Built once; never freed.
+static void index_game_functions() {
+    std::vector<std::pair<uintptr_t, uint32_t>> v;
+    v.reserve(g_recomp_func_count);
+    for (unsigned i = 0; i < g_recomp_func_count; i++)
+        if (g_recomp_funcs[i].fn) v.push_back({(uintptr_t)g_recomp_funcs[i].fn, g_recomp_funcs[i].addr});
+    std::sort(v.begin(), v.end());
+    auto* host = new uintptr_t[v.size()];
+    auto* guest = new uint32_t[v.size()];
+    for (size_t i = 0; i < v.size(); i++) host[i] = v[i].first, guest[i] = v[i].second;
+    crash_addr::set_game_functions(host, guest, v.size());
+}
+
+// Android defaults on; elsewhere the player turns on Graphics > "Write a log file" (logFile=1),
+// or TPHD_LOG_FILE is set: 1 = the default file, a path = that file, 0 = off.
+static void start_log_file(bool error = false) {
+    const char* e = getenv("TPHD_LOG_FILE");
+    if (error) e = "1"; // preserve diagnostics even when continuous logging is disabled
+    if (e && !strcmp(e, "0")) return;
+    const bool chosen = e && *e && strcmp(e, "1");  // a path
+    std::string saved;
+    const char* overlay_trace = getenv("TPHD_OVERLAY_TRACE");
+    const bool tracing_overlay = overlay_trace && !strcmp(overlay_trace,"1");
+    const bool hasSaved = hostui::get("logFile", saved);
+#ifdef __ANDROID__
+    const bool enabledBySetting = !hasSaved || saved != "0";
+#else
+    const bool enabledBySetting = hasSaved && saved == "1";
+#endif
+    if (!(e && *e) && !tracing_overlay && !enabledBySetting) return;
+    std::string path = chosen ? e : "captures/tphd.log";
+    std::error_code ec;
+    if (!chosen) {
+        std::filesystem::create_directories("captures", ec);
+        std::filesystem::remove("captures/tphd-previous.log", ec);
+        std::filesystem::rename(path, "captures/tphd-previous.log", ec);
+    }
+#ifdef _WIN32
+    g_log_fd = _open(path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    g_log_fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
+    if (g_log_fd < 0) { LOG("[log] cannot write %s", path.c_str()); return; }
+    log_ring_write(g_log_fd, log_file_line);  // the lines logged before (only the boot so far)
+    log_set_sink(log_file_sink);
+    LOG("[log] writing %s", path.c_str());
+}
+
+// Started outside its data folder (bin/tphd.exe from another folder, issue #266): the game works in the
+// data folder found from its own location, exactly as when setup's launcher starts it there
+// (platform/start_folder.h). Relative paths in the arguments and in TPHD_ settings keep meaning the
+// folder it was started in. The line for the log (after the version line): empty when nothing changed.
+#ifndef _WIN32
+extern char** environ;
+#endif
+static std::string g_start_folder_note;
+static void enter_data_folder(int argc, char** argv) {
+    namespace fs = std::filesystem;
+    std::string chosen;
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--data-dir")) chosen = argv[i + 1];
+    const char* install = getenv("TPHD_INSTALL_DIR");
+    std::error_code ec;
+    const fs::path here = fs::current_path(ec);
+    if (ec) return;
+    const fs::path data = start_folder::find(start_folder::utf8_path(host::exe_dir()), chosen, install ? install : "");
+    if (!start_folder::needs_change(here, data)) return;
+    static std::deque<std::string> kept;  // argv points into these
+    static const char* const path_args[] = {"--game", "--save", "--user-dir", "--shader-prebuild-root",
+                                            "--shader-prebuild-result", "--shader-prebuild-library"};
+    for (int i = 1; i + 1 < argc; i++)
+        for (const char* name : path_args)
+            if (!strcmp(argv[i], name)) {
+                kept.push_back(start_folder::absolute_from(here, argv[i + 1]));
+                argv[++i] = kept.back().data();
+                break;
+            }
+    std::vector<std::pair<std::string, std::string>> settings;
+#ifdef _WIN32
+    char** env = _environ;
+#else
+    char** env = environ;
+#endif
+    for (char** e = env; e && *e; e++) {
+        const char* eq = strchr(*e, '=');
+        if (!eq || eq == *e) continue;
+        std::string name(*e, eq - *e), value(eq + 1);
+        if (start_folder::path_setting(name, value)) settings.push_back({name, start_folder::absolute_from(here, value)});
+    }
+    for (const auto& [name, value] : settings) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value.c_str());
+#else
+        setenv(name.c_str(), value.c_str(), 1);
+#endif
+    }
+    fs::current_path(data, ec);
+    const auto from = here.u8string(), to = data.u8string();
+    g_start_folder_note = ec ? "cannot enter the data folder " + std::string(to.begin(), to.end()) + ": " + ec.message()
+                             : "started in " + std::string(from.begin(), from.end()) + "; working in the data folder " +
+                                   std::string(to.begin(), to.end());
+}
+
+extern "C" void synthetic_game_frame(Cpu*, PpcFunc);
+
 int main(int argc, char** argv) {
+    // setup's start check of a newly built game, before it replaces the one before (tools/installer/setup.py
+    // build_identity): proves the binary starts here (its libraries load) and says what it is, then exits.
+    // The pipeline identity keys the prepared shaders (pipeline_runtime_identity.h).
+    for (int i = 1; i < argc; ++i)
+        if (!strcmp(argv[i], "--build-identity")) {
+            std::printf("{\"version\": \"%s\", \"commit\": \"%s\", \"variant\": \"%s\", \"pipeline\": \"%s\"}\n",
+                        build::version(), build::commit(), build::variant(), tphd::pipeline_runtime_identity());
+            std::fflush(stdout);
+            return 0;
+        }
+    enter_data_folder(argc, argv);  // before anything reads a relative path
+    std::string shader_prebuild_root;
+    // Android's isolated preparation activity and normal SDL startup share the
+    // same private user directory and verified native library identity.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (!strcmp(argv[i], "--user-dir")) {
+#ifdef _WIN32
+            _putenv_s("TPHD_USER_DIR", argv[++i]);
+#else
+            setenv("TPHD_USER_DIR", argv[++i], 1);
+#endif
+        } else if (!strcmp(argv[i], "--shader-prebuild-root")) shader_prebuild_root = argv[++i];
+        else if (!strcmp(argv[i], "--shader-prebuild-result")) shaderprebuild::resultPath = argv[++i];
+        else if (!strcmp(argv[i], "--shader-prebuild-library")) shaderprebuild::runtimeLibrary = argv[++i];
+    }
     apply_portable_mode();
     default_vulkan_cpu_paths();
 #ifdef _WIN32
@@ -277,27 +516,87 @@ int main(int argc, char** argv) {
                 char* eq = strchr(line, '=');
                 if (line[0] == '#' || !eq || eq == line) continue;
                 *eq = 0;
+                if (sweep && *sweep && getenv(line)) {
+                    LOG("[boot] env.txt: %s left as the models step set it", line);
+                    continue;
+                }
                 setenv(line, eq + 1, 1);
                 LOG("[boot] env.txt: %s=%s", line, eq + 1);
             }
             fclose(f);
         }
+        // the models step's own working folder: an attempt's log and crash reports stay out of the player's
+        // captures/ (a model that stops the game is expected there, not a crash to report)
+        if (const char* cwd = getenv("TPHD_CWD"); cwd && *cwd && chdir(cwd) != 0)
+            fprintf(stderr, "cannot enter %s\n", cwd);
     }
 #endif
     bool warm_shaders = false;
+    bool save_arg = false;  // --save: the command line wins over a save folder chosen in the Saves tab
+                            // (except the install's own folder: save_override below)
 #ifdef TPHD_HAS_VULKAN
     bool renderer_smoke = false;
+#ifdef __ANDROID__
+    bool display_smoke = false;
+#endif
 #endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) config::game_dir = argv[++i];
-        else if (!strcmp(argv[i], "--save") && i + 1 < argc) config::save_dir = argv[++i];
+        else if (!strcmp(argv[i], "--save") && i + 1 < argc) config::save_dir = argv[++i], save_arg = true;
         else if (!strcmp(argv[i], "--trace")) g_trace_hle = true;
         else if (!strcmp(argv[i], "--warm-shaders")) warm_shaders = true;
 #ifdef TPHD_HAS_VULKAN
         else if (!strcmp(argv[i], "--renderer-smoke")) renderer_smoke = true;
+#ifdef __ANDROID__
+        else if (!strcmp(argv[i], "--shared-general-smoke")) setenv("TPHD_VK_SHARED_GENERAL", "1", 1);
+        else if (!strcmp(argv[i], "--isolated-secondary-smoke")) setenv("TPHD_VK_ISOLATED_SECONDARY", "1", 1);
+        else if (!strcmp(argv[i], "--display-smoke")) {
+            renderer_smoke = true; display_smoke = true;
+            setenv("TPHD_VK_GPU_TIMESTAMPS", "1", 0); // optional, game-free measurements
+            setenv("TPHD_VK_STATS", "1", 0); // attribute acquire/present/submission delays
+        }
+#endif
 #endif
     }
+    // test aids (phone runs: no console, no arguments over adb): TPHD_TEST_STDERR=<path> writes stderr to that file
+    // (the Vulkan warm's and the model sweep's lines); TPHD_TEST_WARM_SHADERS=1 is --warm-shaders
+    if (const char* e = getenv("TPHD_TEST_STDERR"); e && *e && freopen(e, "a", stderr)) setvbuf(stderr, nullptr, _IOLBF, 0);
+    if (const char* e = getenv("TPHD_TEST_WARM_SHADERS"); e && !strcmp(e, "1")) warm_shaders = true;
+    // (the Vulkan backend's pipeline cache: TPHD_VK_WARM_PRUNE rebuilds it only in this mode)
+    if (warm_shaders) {
+#ifdef _WIN32
+        _putenv_s("TPHD_WARMING_SHADERS", "1");
+#else
+        setenv("TPHD_WARMING_SHADERS", "1", 1);
+#endif
+    }
+    crash_context::initialize();
+    index_game_functions();
     install_crash_handler();
+    start_log_file();
+    {
+        // Settings > Graphics > Detailed performance profiling (render_prof.h; TPHD_PROFILE wins)
+        std::string saved;
+        rprof::start(hostui::get(rprof::kSettingKey, saved) && saved == "1");
+        gfx::gamepad_backdrop::load_options();
+        // Settings > Graphics > Shader compile: off (default) / fast (background_shaders.h;
+        // TPHD_BG_SHADERS wins)
+        bgshaders::start(bgshaders::parse_level(hostui::get(bgshaders::kSettingKey, saved) ? saved.c_str() : nullptr));
+    }
+    exception_report::sink.store(+[](const char* message) noexcept {
+        static std::once_flag error_log;
+        std::call_once(error_log, [] { if (g_log_fd < 0) start_log_file(true); });
+        LOG("[runtime error] %s", message);
+    }, std::memory_order_release);
+    if (const char* mode = getenv("TPHD_TEST_RUNTIME_ERROR")) {
+        if (!strcmp(mode, "fatal")) fatal("synthetic fatal message");
+        synthetic_game_frame(nullptr, +[](Cpu*) {
+            const char* mode = getenv("TPHD_TEST_RUNTIME_ERROR");
+            if (!strcmp(mode, "explicit")) exception_report::raise("synthetic explicit message");
+            if (!strcmp(mode, "library")) throw std::out_of_range("synthetic library message");
+            throw 42;
+        });
+    }
     // which build on which system: also in crash logs (their last log lines)
     LOG("[boot] Twilight Princess HD %s (%s), %s", build::version(), build::commit(), reporthdr::os_description().c_str());
     // test aid: TPHD_TEST_HOST_CRASH=1 crashes inside a system library (strlen of a bad pointer), so
@@ -311,7 +610,8 @@ int main(int argc, char** argv) {
 #endif
         LOG("%zu", len((const char*)(uintptr_t)16));
     }
-    // Metal or Vulkan: --renderer=, TPHD_RENDERER_RUNTIME, Graphics > Renderer (gfx/renderer.h)
+    // Metal, Vulkan or a registered platform backend: --renderer=, TPHD_RENDERER_RUNTIME, Graphics > Renderer
+    // (gfx/renderer.h, gfx/renderer_ext.h)
     render::choose(argc, argv);
 #ifdef TPHD_HAS_VULKAN
     if(renderer_smoke) {
@@ -322,10 +622,17 @@ int main(int argc, char** argv) {
             try {
                 render::g_backend->init();
             } catch (const std::exception& e) {
-                fprintf(stderr, "[renderer smoke] FAIL: Vulkan could not start: %s\n", e.what());
+                LOG("[renderer smoke] FAIL: Vulkan could not start: %s", e.what());
                 return;
             }
-            result = gfxvk::renderer_smoke_test();
+#ifdef __ANDROID__
+            if (display_smoke) {
+                result = gfxvk::android_display_smoke_test();
+                gx2::shutdown_vulkan_caches();
+            }
+            else
+#endif
+                result = gfxvk::renderer_smoke_test();
         });
         return result;
     }
@@ -359,8 +666,9 @@ int main(int argc, char** argv) {
     std::string rpx = config::game_dir + "/code/Zelda.rpx";
     if (!load_rpx(rpx, m)) fatal("cannot load %s", rpx.c_str());
     if (m.entry != g_recomp_entry_point) fatal("%s does not match the recompiled code", rpx.c_str());
-    LOG("[boot] loaded %s: entry %08X sda %08X sda2 %08X data end %08X", rpx.c_str(), m.entry, m.sda_base, m.sda2_base,
-        m.data_end);
+    LOG("[boot] loaded %s (%s build, title %s): entry %08X sda %08X sda2 %08X data end %08X", rpx.c_str(),
+        g_guest_build_name, g_guest_build_title_id, m.entry, m.sda_base, m.sda2_base, m.data_end);
+    if (m.relocated) LOG("[boot] relocations changed %u places of the loaded game code and data", m.relocated);
 
     dispatch::init();
     init_data_imports();
@@ -372,16 +680,46 @@ int main(int argc, char** argv) {
     mem::write_cstr(arg0, "Zelda.rpx", 16);
     st32(argv_arr, arg0);
     // the game runs on its own threads; the process main thread belongs to the window system
+    const std::string shader_renderer = render::requested() == render::Api::Metal ? "metal" : "vulkan";
+    // a platform backend (gfx/renderer_ext.h) keeps its own shader caches: Metal's and Vulkan's prepared
+    // shaders are not activated for it, and a warm-up run has nothing to prepare
+    const bool own_shader_caches = render::requested() == render::Api::Platform;
+    if (own_shader_caches) {
+        LOG("[shaders] %s renderer: prepared Metal / Vulkan shaders not used (it keeps its own caches)",
+            render::api_name(render::requested()));
+        if (warm_shaders) return 3;  // tools/installer/shader_prebuild.py: RENDERER_UNAVAILABLE
+    }
+    bool pending_shader_warm = false;
+#ifdef __ANDROID__
+    if (warm_shaders && (shader_prebuild_root.empty() || std::filesystem::path(shader_prebuild_root).lexically_normal() == shaderprebuild::root().lexically_normal()))
+        pending_shader_warm = shaderprebuild::activate_pending(config::game_dir, shader_renderer);
+    if (warm_shaders && !shader_prebuild_root.empty() && !pending_shader_warm) {
+        shaderprebuild::finish_pending(false); return 1;
+    }
+#endif
+    if (warm_shaders) shaderprebuild::bind_setup_live_caches();
+    if (!warm_shaders && !pending_shader_warm && !own_shader_caches) shaderprebuild::activate(config::game_dir, shader_renderer);
     render::init();
+    if (warm_shaders && render::active() != render::requested()) {
+        // the requested renderer could not start (e.g. no MoltenVK) and the game fell back:
+        // warming the fallback would claim the wrong renderer's caches as prepared
+        fprintf(stderr, "[shaders] %s renderer unavailable; nothing to prepare for it\n",
+                render::api_name(render::requested()));
+        return 3;  // tools/installer/shader_prebuild.py: RENDERER_UNAVAILABLE
+    }
     mods::cemu::set_vulkan(render::active()==render::Api::Vulkan);
-    if (warm_shaders) {
+    if (warm_shaders || pending_shader_warm) {
+        int warm_result = 1;
         // compile the shader head start once (fills the macOS Metal shader cache), then quit
 #ifdef TPHD_HAS_METAL
-        if (render::active() == render::Api::Metal) return gfx_headstart_warm();
+        if (render::active() == render::Api::Metal) warm_result = gfx_headstart_warm();
 #endif
-        fprintf(stderr, "--warm-shaders fills the Metal shader cache; the %s renderer compiles shaders on first use.\n",
-                render::api_name(render::active()));
-        return 1;
+#ifdef TPHD_HAS_VULKAN
+        if (render::active() == render::Api::Vulkan) warm_result = gfxvk::warm_headstart_shaders();
+#endif
+        if (pending_shader_warm && !shaderprebuild::finish_pending(warm_result == 0)) warm_result = 1;
+        if (warm_shaders) return warm_result;
+        if (warm_result) fprintf(stderr, "[shaders] Preparation incomplete; continuing with exact on-demand compilation.\n");
     }
     static LoadedModule mod = m;
     static uint32_t args = argv_arr;

@@ -9,7 +9,15 @@ if(NOT DEFINED TARGET_WINDOWS)
 endif()
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env TPHD_TEST_HOST_CRASH=1 TPHD_NO_AUDIO=1 "${TPHD}"
+# Match crash_context.cpp: native Windows shells normally provide USERPROFILE, not HOME.
+set(test_home "$ENV{HOME}")
+if(NOT DEFINED ENV{HOME})
+  set(test_home "$ENV{USERPROFILE}")
+endif()
+if(test_home STREQUAL "")
+  message(FATAL_ERROR "a home directory is required to test crash-context redaction")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env TPHD_TEST_HOST_CRASH=1 TPHD_NO_AUDIO=1 "TPHD_TEST_CONTEXT_PATH=${test_home}/crash-test" "${TPHD}"
                 WORKING_DIRECTORY "${WORK}" RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 120)
 if(rc EQUAL 0)
   message(FATAL_ERROR "the executable did not crash:\n${out}\n${err}")
@@ -54,3 +62,10 @@ endif()
 # and the log ring
 expect("--- last log lines ---\n.*TPHD_TEST_HOST_CRASH" "the last log lines")
 message(STATUS "crash address in ${module}: ok")
+
+expect("--- crash context [(]startup[)] ---" "startup settings context")
+expect("TPHD_TEST_CONTEXT_PATH=~/crash-test" "redacted environment path")
+string(FIND "${log}" "${test_home}" home_pos)
+if(NOT home_pos EQUAL -1)
+  message(FATAL_ERROR "crash log contains an unredacted home path")
+endif()

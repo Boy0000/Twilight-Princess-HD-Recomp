@@ -1,3 +1,5 @@
+#include "../mods/manager.h"
+#include "shader_prebuild.h"
 // Menu bar: app menu (Quit, which asks first while a game is in progress: quit_prompt.mm), a Window
 // menu (Close Window on the TV window quits the same way) and a Graphics menu to switch fixes and
 // enhancements while playing. Each option also has a single-key shortcut in the game window.
@@ -7,10 +9,22 @@
 #include "../platform/host.h"
 #include <sys/stat.h>
 #include <ctime>
+#include <string>
+#include <tuple>
 
 #include "../amiibo.h"
 #include "../interp.h"
+#if TPHD_DECOMP
+#include "../t60/t60.h"  // (Frame rate: true logic, saved as t60Steps)
+#endif
+#include "../framegen.h"
 #include "../savestate.h"
+#include "../screenshot.h"
+#include "../input_map.h"
+#include "menu_shortcuts.h"
+#include "../overlay/hostui.h"
+#include "../overlay/overlay.h"
+#include "../mods/code_mods.h"
 #include "../crashrec.h"
 #include "../aspect.h"
 #include "../look.h"
@@ -89,22 +103,44 @@ static void set_pref(NSString* key, id value) {
         [g_defaults setObject:value forKey:key];
     }
 }
+#ifdef TPHD_HAS_VULKAN
+namespace gfxvk {
+void load_device_setting() {
+    if (g_prefs) if (id value = pref(@"vkDevice"))
+        if ([value isKindOfClass:[NSString class]]) set_device_setting([value UTF8String]);
+}
+void save_device_setting() {
+    if (!g_prefs || env_set({"TPHD_VK_DEVICE"})) return;
+    set_pref(@"vkDevice", [NSString stringWithUTF8String:device_setting().c_str()]);
+    if (NSString* p = portable_prefs_path()) [g_portable_prefs writeToFile:p atomically:YES];
+}
+}
+#endif
 static void load_prefs() {
     g_prefs_loaded = true;
     if (!g_prefs) return;
     auto saved = [&](NSString* key, std::initializer_list<const char*> env) { return !env_set(env) && pref(key) != nil; };
     if (saved(@"resScale", {"TPHD_RES_SCALE"})) set_res([pref(@"resScale") floatValue]);
     if (saved(@"aniso", {"TPHD_ANISO"})) render::set_aniso([pref(@"aniso") boolValue]);
+    if (saved(@"bloomStrength", {"TPHD_BLOOM_STRENGTH"})) render::set_bloom_strength([pref(@"bloomStrength") floatValue]);
+    if (saved(@"horizonHaze", {"TPHD_HORIZON_HAZE", "TPHD_SKY_HAZE"})) render::set_horizon_haze([pref(@"horizonHaze") floatValue]);
+    if (saved(@"cloudShadows", {"TPHD_CLOUD_SHADOWS"})) render::set_cloud_shadows([pref(@"cloudShadows") boolValue]);
+    if (saved(@"fullLight", {"TPHD_FULL_LIGHT"})) render::set_full_light([pref(@"fullLight") boolValue]);
+    if (saved(@"sharpText", {"TPHD_SHARP_TEXT"})) render::set_sharp_text([pref(@"sharpText") boolValue]);
+    if (saved(@"cloudStyle", {"TPHD_CLOUD_STYLE"})) render::set_cloud_style([pref(@"cloudStyle") intValue]);
     if (saved(@"fxaa", {"TPHD_FXAA"})) render::set_fxaa([pref(@"fxaa") boolValue]);
-    // frame rate: fps60 is the mode (0 30 fps, 1 frame interpolation; the key predates 120/240 fps),
-    // interpFps the interpolation's rate
+    // frame rate: fps60 is the mode (0 30 fps, 1 frame interpolation; a saved 2, the retired True 60,
+    // loads as 60 fps interpolation; the key predates
+    // 120/240 fps), interpFps the interpolation's rate; "keep game speed" for 60 and for 120/240 fps
     if (saved(@"interpFps", {"TPHD_INTERP_FPS"})) interp::set_fps([pref(@"interpFps") intValue]);
-    if (saved(@"aspect", {"TPHD_ASPECT"})) aspect::set_mode([pref(@"aspect") intValue]);
-    if (saved(@"bloom", {"TPHD_BLOOM"})) look::set_bloom([pref(@"bloom") intValue]);
-    if (saved(@"hud", {"TPHD_HUD"})) look::set_hud([pref(@"hud") boolValue]);
-    if (saved(@"fog", {"TPHD_FOG"})) look::set_fog([pref(@"fog") intValue]);
-    if (saved(@"sharpness", {"TPHD_SHARPNESS"})) look::set_sharpness([pref(@"sharpness") intValue]);
-    if (saved(@"fps60", {"TPHD_INTERP", "TPHD_INTERP_FPS"})) interp::set_mode([pref(@"fps60") intValue]);
+    if (saved(@"fps60", {"TPHD_INTERP", "TPHD_TRUE60", "TPHD_INTERP_FPS"})) interp::set_mode([pref(@"fps60") intValue]);
+    if (saved(@"fpsGenerated", {"TPHD_FRAMEGEN"})) framegen::set_chosen([pref(@"fpsGenerated") boolValue]);  // 60 fps (generated)
+    if (saved(@"fps60Paced", {"TPHD_INTERP_PACED"})) interp::load_paced_interpolation_at(60, [pref(@"fps60Paced") boolValue]);
+    if (saved(@"fpsHighPaced", {"TPHD_INTERP_PACED"})) interp::load_paced_interpolation_at(120, [pref(@"fpsHighPaced") boolValue]);
+#if TPHD_DECOMP
+    // true logic (decomp build): the steps per 30 Hz frame, 1 / 2 / 4 (TPHD_T60_STEPS wins and is not saved)
+    if (saved(@"t60Steps", {"TPHD_T60_STEPS"})) t60::load_saved_n([pref(@"t60Steps") intValue]);
+#endif
 #ifdef TPHD_HAS_VULKAN
     if (saved(@"vkPresentMode", {"TPHD_VK_PRESENT_MODE"})) gfxvk::set_present_mode([pref(@"vkPresentMode") intValue]);
 #endif
@@ -113,15 +149,25 @@ static void save_prefs() {
     if (!g_prefs || !g_prefs_loaded) return;
     if (!env_set({"TPHD_RES_SCALE"})) set_pref(@"resScale", @(current_res_scale()));
     if (!env_set({"TPHD_ANISO"})) set_pref(@"aniso", @(render::aniso()));
+    if (!env_set({"TPHD_BLOOM_STRENGTH"})) set_pref(@"bloomStrength", @(render::bloom_strength()));
+    if (!env_set({"TPHD_HORIZON_HAZE", "TPHD_SKY_HAZE"})) set_pref(@"horizonHaze", @(render::horizon_haze()));
+    if (!env_set({"TPHD_CLOUD_SHADOWS"})) set_pref(@"cloudShadows", @(render::cloud_shadows()));
+    if (!env_set({"TPHD_FULL_LIGHT"})) set_pref(@"fullLight", @(render::full_light()));
+    if (!env_set({"TPHD_SHARP_TEXT"})) set_pref(@"sharpText", @(render::sharp_text()));
+    if (!env_set({"TPHD_CLOUD_STYLE"})) set_pref(@"cloudStyle", @(render::cloud_style()));
     if (!env_set({"TPHD_FXAA"})) set_pref(@"fxaa", @(render::fxaa()));
     if (!env_set({"TPHD_INTERP", "TPHD_INTERP_FPS"})) set_pref(@"fps60", @(interp::mode()));
     if (!env_set({"TPHD_INTERP_FPS"})) set_pref(@"interpFps", @(interp::fps()));
-    if (!env_set({"TPHD_ASPECT"})) set_pref(@"aspect", @(aspect::mode()));
-    if (!env_set({"TPHD_BLOOM"})) set_pref(@"bloom", @(look::bloom()));
-    if (!env_set({"TPHD_HUD"})) set_pref(@"hud", @(look::hud()));
-    if (!env_set({"TPHD_FOG"})) set_pref(@"fog", @(look::fog()));
-    if (!env_set({"TPHD_SHARPNESS"})) set_pref(@"sharpness", @(look::sharpness()));
+    if (!env_set({"TPHD_FRAMEGEN"})) set_pref(@"fpsGenerated", @(framegen::chosen()));
+    if (!env_set({"TPHD_INTERP_PACED"})) {
+        set_pref(@"fps60Paced", @(interp::paced_interpolation_at(60)));
+        set_pref(@"fpsHighPaced", @(interp::paced_interpolation_at(120)));
+    }
+#if TPHD_DECOMP
+    if (!env_set({"TPHD_T60_STEPS"})) set_pref(@"t60Steps", @(t60::requested_n()));
+#endif
 #ifdef TPHD_HAS_VULKAN
+    if (!env_set({"TPHD_VK_DEVICE"})) set_pref(@"vkDevice", [NSString stringWithUTF8String:gfxvk::device_setting().c_str()]);
     if (!env_set({"TPHD_VK_PRESENT_MODE"})) set_pref(@"vkPresentMode", @(gfxvk::present_mode()));
 #endif
     if (NSString* p = portable_prefs_path()) [g_portable_prefs writeToFile:p atomically:YES];
@@ -178,6 +224,16 @@ static void choose_renderer(render::Api a) {
     }];
 }
 
+@interface WWShortcutMenu : NSObject <NSMenuDelegate>
+@end
+@implementation WWShortcutMenu
+- (void)activate:(NSMenuItem*)item { overlay::activate_shortcut((int)item.tag); }
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+    menu_shortcuts::fill_shortcut_menu(menu, input_map::current(), self, @selector(activate:));
+}
+@end
+static WWShortcutMenu* g_shortcut_menu;
+
 // Save States menu: items are rebuilt each time it opens (slot time and area)
 @interface WWStateMenu : NSObject <NSMenuDelegate>
 @end
@@ -193,14 +249,16 @@ static void choose_renderer(render::Api a) {
     auto label = [&](int i) -> NSString* {
         const ss::SlotInfo& s = info[i];
         if (!s.used) return @"empty";
-        NSString* d = [NSString stringWithFormat:@"%s%s%s", s.when.c_str(), s.area.empty() ? "" : " · ", s.area.c_str()];
+        NSString* d = [NSString stringWithFormat:@"%s%s%s%s", s.when.c_str(), s.area.empty() ? "" : " · ", s.area.c_str(),
+                                                    s.portable ? "" : " · full"];
+        if (!s.controller.empty()) d = [d stringByAppendingFormat:@" · %s", s.controller.c_str()];
         return s.compatible ? d : [d stringByAppendingString:@" (incompatible)"];
     };
     for (int i = 1; i <= ss::kSlots; i++) {
         NSMenuItem* it = [m addItemWithTitle:[NSString stringWithFormat:@"Save to slot %d  (%@)", i, label(i)] action:@selector(save:) keyEquivalent:@""];
         it.target = self;
         it.tag = i;
-        it.toolTip = [NSString stringWithFormat:@"Shortcut in game: Shift+F%d", i + 1];
+        it.toolTip = [NSString stringWithFormat:@"Shortcut in game: %s", input_map::shortcut_key_label(input_map::current().shortcuts[input_map::kSave1 + i - 1].keys[0]).c_str()];
     }
     [m addItem:[NSMenuItem separatorItem]];
     for (int i = 1; i <= ss::kSlots; i++) {
@@ -208,7 +266,7 @@ static void choose_renderer(render::Api a) {
         it.target = self;
         it.tag = i;
         it.enabled = info[i].used && info[i].compatible;
-        it.toolTip = [NSString stringWithFormat:@"Shortcut in game: F%d", i + 1];
+        it.toolTip = [NSString stringWithFormat:@"Shortcut in game: %s", input_map::shortcut_key_label(input_map::current().shortcuts[input_map::kLoad1 + i - 1].keys[0]).c_str()];
     }
     // crash recovery (crashrec.cpp): automatic states every few minutes + recorded input
     [m addItem:[NSMenuItem separatorItem]];
@@ -236,8 +294,24 @@ static WWStateMenu* g_state_menu;
 @end
 
 @implementation WWGraphicsMenu
+- (void)rebuildShaders:(NSMenuItem*)item {
+    NSAlert* alert = [NSAlert new];
+    alert.messageText = shaderprebuild::request_rebuild() ? @"Shader cache rebuild requested" : @"Could not save the rebuild request";
+    alert.informativeText = [NSString stringWithUTF8String:shaderprebuild::setup_hint()];
+    [alert runModal];
+}
+- (void)setBloom:(NSMenuItem*)item { render::set_bloom_strength(item.tag / 100.0f); update_title(); }
+- (void)setHaze:(NSMenuItem*)item { render::set_horizon_haze(item.tag / 100.0f); update_title(); }
+- (void)setCloudStyle:(NSMenuItem*)item { render::set_cloud_style((int)item.tag); update_title(); }
+- (void)toggleCloudShadows:(NSMenuItem*)item { render::set_cloud_shadows(!render::cloud_shadows()); update_title(); }
+- (void)toggleFullLight:(NSMenuItem*)item { render::set_full_light(!render::full_light()); update_title(); }
+- (void)toggleSharpText:(NSMenuItem*)item { render::set_sharp_text(!render::sharp_text()); update_title(); }
+- (void)setAO:(NSMenuItem*)item { render::set_ao_mode((int)item.tag); update_title(); }
 - (void)toggleAniso:(NSMenuItem*)item { render::set_aniso(!render::aniso()); update_title(); }
 - (void)capture:(NSMenuItem*)item { render::request_capture(); }
+- (void)screenshot:(NSMenuItem*)item { screenshot::request(); }
+- (void)openScreenshots:(NSMenuItem*)item { hostui::open_folder(screenshot::dir()); }
+- (void)toggleScreenshotGamePad:(NSMenuItem*)item { screenshot::set_gamepad_too(!screenshot::gamepad_too()); }
 - (void)openSettings:(NSMenuItem*)item { overlay::set_open(!overlay::is_open()); }  // Cmd+, toggles
 - (void)setRenderer:(NSMenuItem*)item { choose_renderer((render::Api)item.tag); }
 - (void)recordSound:(NSMenuItem*)item { gfx::menu_hotkey(kVK_ANSI_9); }
@@ -246,16 +320,41 @@ static WWStateMenu* g_state_menu;
     gfx::show_drc_window(item.tag == 0);  // the GamePad window follows the controller choice
     gfx::set_host_setting("proController", item.tag == 1 ? "1" : "0");  // as the settings overlay saves it
 }
+- (void)setFaceLayout:(NSMenuItem*)item {
+    // issue #78: which host face buttons drive the Wii U's A/B/X/Y (the same as the Controls window)
+    input_map::Mapping m = input_map::current();
+    if (item.tag == 4) input_map::restore_pad_preset(m);
+    else if (item.tag == 3) {
+        bool legacy = false;std::string guid,name;input_map::active_controller(guid,name);
+        for (const auto& pad : input::controllers())
+            if (pad.guid == guid && pad.name == name) legacy = input_map::legacy_gamecube_faces(pad);
+        input_map::apply_gamecube(m,legacy);
+    }
+    else if (item.tag == 2) input_map::set_face_auto(m, true);
+    else input_map::apply_face_layout(m, item.tag == 1 ? input_map::FaceLayout::kLabels : input_map::FaceLayout::kPosition);
+    input_map::set_current(m);
+}
 - (void)toggleInterpFps:(NSMenuItem*)item { interp::toggle_fps((int)item.tag); update_title(); }
+#if TPHD_DECOMP
+// true logic (decomp build): N 2 / 4 steps per 30 Hz frame on, or back to 30 fps if it is on at that N already
+- (void)toggleTrueLogic:(NSMenuItem*)item {
+    if (t60::requested_n() == (int)item.tag) {
+        interp::set_true_logic(1);
+        interp::set_mode(0);
+    } else {
+        interp::set_true_logic((int)item.tag);
+    }
+    update_title();
+}
+#endif
 - (void)toggleDrcWindow:(NSMenuItem*)item { gfx::show_drc_window(!gfx::drc_window_shown()); }
 - (void)toggleFxaa:(NSMenuItem*)item { render::set_fxaa(!render::fxaa()); update_title(); }
 - (void)setRes:(NSMenuItem*)item { set_res(kResScales[item.tag]); update_title(); }
-- (void)setAspect:(NSMenuItem*)item { aspect::set_mode((int)item.tag); update_title(); }
-- (void)setBloom:(NSMenuItem*)item { look::set_bloom((int)item.tag); update_title(); }
-- (void)toggleHud:(NSMenuItem*)item { look::set_hud(!look::hud()); update_title(); }
-- (void)setFog:(NSMenuItem*)item { look::set_fog((int)item.tag); update_title(); }
-- (void)setSharpness:(NSMenuItem*)item { look::set_sharpness((int)item.tag); update_title(); }
-- (void)tapAmiibo:(NSMenuItem*)item { amiibo::tap((int)item.tag); }
+- (void)setAspect:(NSMenuItem*)item {
+    aspect::set_mode((int)item.tag);
+    gfx::set_host_setting("aspectMode", std::to_string((int)item.tag));  // as the settings overlay saves it
+    update_title();
+}
 - (BOOL)validateMenuItem:(NSMenuItem*)item {
     if (item.action == @selector(setRes:))
         item.state = fabsf(kResScales[item.tag] - current_res_scale()) < 0.01f ? NSControlStateValueOn : NSControlStateValueOff;
@@ -278,12 +377,40 @@ static WWStateMenu* g_state_menu;
     }
     if (item.action == @selector(setController:))
         item.state = (item.tag == 1) == input::pro_controller() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(setFaceLayout:)) {
+        const auto m = input_map::current();
+        input_map::FaceLayout fl = input_map::face_layout(m);
+        bool on = item.tag == 3 ? m.preset.gamecube : item.tag == 2 ? m.face_auto :
+            item.tag < 2 && !m.face_auto && !m.preset.gamecube &&
+            fl == (item.tag == 1 ? input_map::FaceLayout::kLabels : input_map::FaceLayout::kPosition);
+        if (item.tag == 4) return m.preset.saved;
+        item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+#if TPHD_DECOMP
+    if (item.action == @selector(toggleInterpFps:))
+        item.state = interp::mode() == 1 && interp::fps() == item.tag && t60::requested_n() <= 1 ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleTrueLogic:))
+        item.state = t60::requested_n() == item.tag ? NSControlStateValueOn : NSControlStateValueOff;
+#else
     if (item.action == @selector(toggleInterpFps:))
         item.state = interp::mode() == 1 && interp::fps() == item.tag ? NSControlStateValueOn : NSControlStateValueOff;
+#endif
     if (item.action == @selector(toggleDrcWindow:)) {
         item.state = gfx::drc_window_shown() ? NSControlStateValueOn : NSControlStateValueOff;
         return gfx::drc_window_available();
     }
+    if (item.action == @selector(setBloom:))
+        item.state = fabsf(render::bloom_strength() * 100.0f - item.tag) < 0.5f ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(setCloudStyle:))
+        item.state = render::cloud_style() == item.tag ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleCloudShadows:))
+        item.state = render::cloud_shadows() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleFullLight:))
+        item.state = render::full_light() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(toggleSharpText:))
+        item.state = render::sharp_text() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(setHaze:))
+        item.state = fabsf(render::horizon_haze() * 100.0f - item.tag) < 0.5f ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleFxaa:)) {
         item.state = render::fxaa() ? NSControlStateValueOn : NSControlStateValueOff;
         return render::feature_available(render::kFeatureFXAA);
@@ -293,6 +420,12 @@ static WWStateMenu* g_state_menu;
         return render::feature_available(render::kFeatureAniso);
     }
     if (item.action == @selector(capture:)) return render::feature_available(render::kFeatureCapture);
+    if (item.action == @selector(screenshot:)) {
+        item.title = @"Take Screenshot";
+
+    }
+    if (item.action == @selector(toggleScreenshotGamePad:))
+        item.state = screenshot::gamepad_too() ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 @end
@@ -318,17 +451,16 @@ void install_menu(NSWindow* tv) {
 
     NSMenuItem* appItem = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     NSMenu* app = [NSMenu new];
-    // the settings overlay (overlay/overlay.h), at the place and with the shortcut macOS apps use;
-    // F1 also works (Fn+F1 unless the top row sends standard function keys)
-    NSMenuItem* settings = [app addItemWithTitle:@"Settings\u2026" action:@selector(openSettings:) keyEquivalent:@","];
-    settings.target = g_target;
-    settings.toolTip = @"In-game settings overlay over the picture (F1, or \u2318, in the game window)";
+    // the settings overlay (overlay/overlay.h), at the place and with the fixed Cmd+, macOS apps use;
+    // Esc and F1 work in the game window (Fn+F1 unless the top row sends standard function keys)
+    menu_shortcuts::add_settings_item(app, g_target, @selector(openSettings:));
     [app addItem:[NSMenuItem separatorItem]];
     [app addItemWithTitle:@"Quit Twilight Princess HD" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = app;
 
     NSMenuItem* gfxItem = [bar addItemWithTitle:@"Graphics" action:nil keyEquivalent:@""];
     NSMenu* g = [[NSMenu alloc] initWithTitle:@"Graphics"];
+    add(g, @"Rebuild shader cache", @selector(rebuildShaders:), @"", 0);
     if (render::can_choose()) {
         // both renderers are built in: the choice is saved and used from the next start
         [g addItemWithTitle:@"Renderer (takes effect after a restart)" action:nil keyEquivalent:@""].enabled = NO;
@@ -336,45 +468,78 @@ void install_menu(NSWindow* tv) {
         add(g, @"    Metal", @selector(setRenderer:), @"", (NSInteger)render::Api::Metal).toolTip =
             @"Apple's Metal: the original renderer, all features";
         add(g, @"    Vulkan (MoltenVK)", @selector(setRenderer:), @"", (NSInteger)render::Api::Vulkan).toolTip =
-            [@"Vulkan through MoltenVK (needs: brew install vulkan-loader molten-vk glslang). Falls back to Metal if it cannot start." stringByAppendingString:why];
+            [@"Vulkan through MoltenVK (included in the release; source builds: brew install vulkan-loader molten-vk glslang). Falls back to Metal if it cannot start." stringByAppendingString:why];
         [g addItem:[NSMenuItem separatorItem]];
     }
-    [g addItemWithTitle:@"Internal resolution (R cycles)" action:nil keyEquivalent:@""].enabled = NO;
-    add(g, @"    1x (1920x1080, as on Wii U)", @selector(setRes:), @"R", 0);
-    add(g, @"    1.33x (2560x1440)", @selector(setRes:), @"R", 1);
-    add(g, @"    1.5x (2880x1620)", @selector(setRes:), @"R", 2);
-    add(g, @"    2x (3840x2160)", @selector(setRes:), @"R", 3);
+    [g addItemWithTitle:@"Internal resolution" action:nil keyEquivalent:@""].enabled = NO;
+    add(g, @"    1x (1280x720, as on Wii U)", @selector(setRes:), @"R", 0);
+    add(g, @"    1.5x (1920x1080)", @selector(setRes:), @"R", 1);
+    add(g, @"    2x (2560x1440)", @selector(setRes:), @"R", 2);
+    add(g, @"    3x (3840x2160)", @selector(setRes:), @"R", 3);
     [g addItem:[NSMenuItem separatorItem]];
     [g addItemWithTitle:@"Aspect ratio" action:nil keyEquivalent:@""].enabled = NO;
     add(g, @"    16:9 (original)", @selector(setAspect:), @"", aspect::kOriginal);
     add(g, @"    Match window", @selector(setAspect:), @"", aspect::kWindow).toolTip =
         @"The picture takes the shape of the TV window (or the screen in full screen): wider shows more to the sides";
+    add(g, @"    4:3", @selector(setAspect:), @"", aspect::k4x3);
     add(g, @"    16:10", @selector(setAspect:), @"", aspect::k16x10);
     add(g, @"    21:9", @selector(setAspect:), @"", aspect::k21x9);
     add(g, @"    32:9", @selector(setAspect:), @"", aspect::k32x9);
     [g addItem:[NSMenuItem separatorItem]];
-    [g addItemWithTitle:@"Bloom" action:nil keyEquivalent:@""].enabled = NO;
-    for (int b = 0; b < look::kBloomModes; b++)
-        add(g, [@"    " stringByAppendingString:@(look::bloom_name(b))], @selector(setBloom:), @"", b);
-    add(g, @"Show the HUD", @selector(toggleHud:), @"").toolTip = @"Hearts, rupees and the buttons; menus and messages always show";
-    [g addItemWithTitle:@"Distant fog" action:nil keyEquivalent:@""].enabled = NO;
-    for (int f = 0; f < look::kBloomModes; f++)
-        add(g, [@"    " stringByAppendingString:@(look::bloom_name(f))], @selector(setFog:), @"", f);
-    [g addItemWithTitle:@"Texture sharpness" action:nil keyEquivalent:@""].enabled = NO;
-    for (int s = 0; s < look::kSharpnessModes; s++)
-        add(g, [@"    " stringByAppendingString:@(look::sharpness_name(s))], @selector(setSharpness:), @"", s);
+    [g addItemWithTitle:@"Ambient occlusion" action:nil keyEquivalent:@""].enabled = NO;
+    add(g, @"    Original (as on Wii U)", @selector(setAO:), @"O", 0);
+    add(g, @"    Centre fix", @selector(setAO:), @"O", 1);
+    add(g, @"    Centre + noise fix", @selector(setAO:), @"O", 2);
+    add(g, @"Full-size occlusion depth", @selector(toggleHires:), @"M");
+    add(g, @"Full-size torchlight", @selector(toggleFullLight:), @"").toolTip =
+        @"Torches and other point lights at the screen's resolution: no blocky, flickering outlines around lit objects";
     [g addItem:[NSMenuItem separatorItem]];
+    NSMenuItem* bloomItem = [g addItemWithTitle:@"Bloom strength" action:nil keyEquivalent:@""];
+    NSMenu* bloomMenu = [[NSMenu alloc] initWithTitle:@"Bloom strength"];
+    bloomItem.submenu = bloomMenu;
+    add(bloomMenu, @"Off", @selector(setBloom:), @"", 0);
+    add(bloomMenu, @"50%", @selector(setBloom:), @"", 50);
+    add(bloomMenu, @"100% (default)", @selector(setBloom:), @"", 100);
+    add(bloomMenu, @"150%", @selector(setBloom:), @"", 150);
+    add(bloomMenu, @"200%", @selector(setBloom:), @"", 200);
+    NSMenuItem* hazeItem = [g addItemWithTitle:@"Horizon haze" action:nil keyEquivalent:@""];
+    hazeItem.toolTip = @"The pale band low in the sky. Less haze gives a clearer, deeper blue sky.";
+    NSMenu* hazeMenu = [[NSMenu alloc] initWithTitle:@"Horizon haze"];
+    hazeItem.submenu = hazeMenu;
+    add(hazeMenu, @"Off (clear sky)", @selector(setHaze:), @"", 0);
+    add(hazeMenu, @"30%", @selector(setHaze:), @"", 30);
+    add(hazeMenu, @"60%", @selector(setHaze:), @"", 60);
+    add(hazeMenu, @"100% (default)", @selector(setHaze:), @"", 100);
+    NSMenuItem* cloudItem = [g addItemWithTitle:@"Cloud style" action:nil keyEquivalent:@""];
+    NSMenu* cloudMenu = [[NSMenu alloc] initWithTitle:@"Cloud style"];
+    cloudItem.submenu = cloudMenu;
+    add(cloudMenu, @"Original (default)", @selector(setCloudStyle:), @"", 0);
+    add(cloudMenu, @"Toon clouds (Lite)", @selector(setCloudStyle:), @"", 1);
+    add(cloudMenu, @"Toon clouds (High)", @selector(setCloudStyle:), @"", 2);
+    add(g, @"Cloud shadows", @selector(toggleCloudShadows:), @"").toolTip =
+        @"Soft shadows of the drifting sky clouds on the sea, islands and characters";
     add(g, @"16x anisotropic filtering (N)", @selector(toggleAniso:), @"N");
-    add(g, @"Edge smoothing, FXAA (8)", @selector(toggleFxaa:), @"8");
+    add(g, @"Edge smoothing, FXAA", @selector(toggleFxaa:), @"8");
+    add(g, @"Sharper text", @selector(toggleSharpText:), @"").toolTip =
+        @"The game's text and button words keep crisp edges above 1x resolution instead of being scaled up soft";
+    add(g, @"40 fps: frame interpolation (for 40, 80 and 120 Hz screens)", @selector(toggleInterpFps:), @"", 40);
     add(g, @"60 fps: frame interpolation (6)", @selector(toggleInterpFps:), @"6", 60);
     add(g, @"120 fps: frame interpolation", @selector(toggleInterpFps:), @"", 120);
     add(g, @"240 fps: frame interpolation", @selector(toggleInterpFps:), @"", 240);
+#if TPHD_DECOMP
+    add(g, @"60 fps: true logic (the game runs 60 steps a second)", @selector(toggleTrueLogic:), @"", 2);
+    add(g, @"120 fps: true logic (experimental)", @selector(toggleTrueLogic:), @"", 4);
+#endif
     [g addItem:[NSMenuItem separatorItem]];
-    NSMenuItem* capture = add(g, @"Capture frame for debugging", @selector(capture:), @"");
-    capture.keyEquivalent = @"p";  // ⌘P (a plain P in play was too easy to hit); F12 in game too
-    capture.toolTip = render::active() == render::Api::Vulkan
-                          ? @"Shortcut: ⌘P, or F12 in game. Vulkan: the TV, GamePad and window pictures (the draw log is Metal only)"
-                          : @"Shortcut: ⌘P, or F12 in game";
+    add(g, @"Take Screenshot", @selector(screenshot:), @"").toolTip =
+        @"Saves the TV picture as a PNG (internal resolution, without the settings overlay) in the screenshots folder. "
+        @"The key can be changed in Settings > Shortcuts.";
+    add(g, @"    Also Save the GamePad Screen", @selector(toggleScreenshotGamePad:), @"").toolTip =
+        @"A second file, ..._GamePad.png, while the GamePad picture is shown (its window or the overlay)";
+    add(g, @"    Open Screenshots Folder", @selector(openScreenshots:), @"");
+    add(g, @"Capture frame for debugging (P)", @selector(capture:), @"P").toolTip =
+        render::active() == render::Api::Vulkan ? @"Shortcut in game: P. Vulkan: the TV, GamePad and window pictures (the draw log is Metal only)"
+                                                 : @"Shortcut in game: P";
     add(g, @"Record 3 s of sound activity (9)", @selector(recordSound:), @"9");
     gfxItem.submenu = g;
 
@@ -383,6 +548,17 @@ void install_menu(NSWindow* tv) {
     [in addItemWithTitle:@"Keyboard and controllers act as" action:nil keyEquivalent:@""].enabled = NO;
     add(in, @"    Wii U GamePad", @selector(setController:), @"", 0);
     add(in, @"    Wii U Pro Controller", @selector(setController:), @"", 1);
+    [in addItemWithTitle:@"Face buttons drive the Wii U's A/B/X/Y" action:nil keyEquivalent:@""].enabled = NO;
+    add(in, @"    By position (Nintendo)", @selector(setFaceLayout:), @"", 0).toolTip =
+        @"The bottom face button is B and the right one is A (Nintendo layout)";
+    add(in, @"    By label (Xbox)", @selector(setFaceLayout:), @"", 1).toolTip =
+        @"The button named A is A: on an Xbox pad A accepts/acts and B goes back (issue #78). "
+        @"Rewrites the A/B/X/Y controller bindings only";
+    add(in, @"    Automatic", @selector(setFaceLayout:), @"", 2).toolTip =
+        @"Follows the labels printed on the pad that was plugged in first: by label on an Xbox pad, "
+        @"by position on a Nintendo one";
+    add(in, @"    GameCube", @selector(setFaceLayout:), @"", 3).toolTip = @"GameCube controls; keeps previous bindings for Restore.";
+    add(in, @"    Restore previous controller bindings", @selector(setFaceLayout:), @"", 4);
     [in addItem:[NSMenuItem separatorItem]];
     add(in, @"Show GamePad screen (\u2318G)", @selector(toggleDrcWindow:), @"");
     [in addItem:gfx::controls_menu_item()];
@@ -397,7 +573,108 @@ void install_menu(NSWindow* tv) {
     inItem.submenu = in;
     install_display_menu(bar);  // Display: full screen, scaling, GamePad screen mode (display.mm)
 
-    // Save States: 5 slots (savestate.cpp) on F2..F6: the key loads, Shift+the key saves (F1: the settings overlay)
+    // Gameplay: optional mods, all off by default (runtime/src/mods/). One line per option.
+    NSMenuItem* gpItem = [bar addItemWithTitle:@"Gameplay" action:nil keyEquivalent:@""];
+    NSMenu* gp = [[NSMenu alloc] initWithTitle:@"Gameplay"];
+    toggle(gp, @"Enable code mods (PowerPC mods)", ^BOOL { return mods::code::enabled(); }, ^(BOOL on) {
+        mods::code::request(on);overlay::set_open(true);
+    }, @"Rebuild game code with mod support; confirmation is in Settings > Mods");
+    [gp addItemWithTitle:@"Camera" action:nil keyEquivalent:@""].enabled = NO;
+    toggle(gp, @"    Direct right-stick camera (no easing)", ^BOOL { return mods::direct_camera(); }, ^(BOOL on) { mods::set_direct_camera(on); },
+           @"The right stick turns the camera at a constant rate as soon as it is pushed");
+    for (float sp : {0.5f, 1.0f, 1.5f, 2.0f})
+        toggle(gp, [NSString stringWithFormat:@"        Speed %gx", sp], ^BOOL { return mods::camera_speed() == sp; }, ^(BOOL) { mods::set_camera_speed(sp); });
+    toggle(gp, @"    Mouse camera (click the picture to capture, Esc releases)", ^BOOL { return mods::mouse_camera(); },
+           ^(BOOL on) { mods::set_mouse_camera(on); }, @"Mouse turns the camera; middle click or Esc releases the pointer; left click fires an aimed item");
+    for (float se : {0.08f, 0.15f, 0.3f})
+        toggle(gp, [NSString stringWithFormat:@"        Sensitivity %s", se < 0.1f ? "low" : se < 0.2f ? "medium" : "high"],
+               ^BOOL { return mods::mouse_sensitivity() == se; }, ^(BOOL) { mods::set_mouse_sensitivity(se); });
+    toggle(gp, @"    First person on R3 / mouse wheel", ^BOOL { return mods::first_person_wheel(); }, ^(BOOL on) { mods::set_first_person_wheel(on); },
+           @"Right-stick click (keyboard V) or wheel forward enters the first-person view, wheel back leaves it");
+    [gp addItem:[NSMenuItem separatorItem]];
+    toggle(gp, @"Climb any wall", ^BOOL { return mods::climb_enabled(); }, ^(BOOL on) { mods::set_climb_enabled(on); },
+           @"Grab and climb any wall (stamina wheel; B or A lets go)");
+    // traversal mods (mods/traversal.cpp): the switch, then the factor presets (the overlay has sliders)
+    auto factors = [gp](NSString* title, const char* id, BOOL (^on)(void), NSString* tip, const char* key, float (*value)()) {
+        std::string mod = id;
+        toggle(gp, title, on, ^(BOOL v) { mods::manager::set_enabled(mod, v); }, tip);
+        std::string option = key;
+        for (float f : {1.25f, 1.5f, 2.f, 3.f})
+            toggle(gp, [NSString stringWithFormat:@"        Speed %gx", f], ^BOOL { return value() == f; },
+                   ^(BOOL) { mods::manager::set_traversal_option(option, f); });
+    };
+    factors(@"Faster ladders", "ladder-speed", ^BOOL { return mods::ladder_speed(); },
+            @"The climbing animation plays faster, so hands and feet stay in step", "ladder-speed.factor", mods::ladder_speed_factor);
+    factors(@"Faster sidling", "sidle-speed", ^BOOL { return mods::sidle_speed(); },
+            @"Sidling along walls is faster; the animation speeds up with the movement", "sidle-speed.factor", mods::sidle_speed_factor);
+    factors(@"Faster ivy climbing", "ivy-speed", ^BOOL { return mods::ivy_speed(); },
+            @"Climbing ivy and vines is faster, up, down and sideways", "ivy-speed.factor", mods::ivy_speed_factor);
+    factors(@"Faster ledge hanging", "hang-speed", ^BOOL { return mods::hang_speed(); },
+            @"Moving along a ledge while hanging from it is faster", "hang-speed.factor", mods::hang_speed_factor);
+    toggle(gp, @"Sailing speed", ^BOOL { return mods::sail_speed(); }, ^(BOOL on) { mods::manager::set_enabled("sail-speed", on); },
+           @"Multiplies the speed the wind gives the boat; the jump keeps its normal height");
+    for (auto [title, key, value] : {std::tuple{@"    Normal sail", "sail-speed.normal", mods::sail_speed_normal_factor},
+                                     {@"    Swift Sail", "sail-speed.swift", mods::sail_speed_swift_factor}}) {
+        [gp addItemWithTitle:title action:nil keyEquivalent:@""].enabled = NO;
+        std::string option = key;
+        float (*get)() = value;  // (blocks cannot capture structured bindings)
+        for (float f : {1.25f, 1.5f, 2.f, 3.f})
+            toggle(gp, [NSString stringWithFormat:@"        Speed %gx", f], ^BOOL { return get() == f; },
+                   ^(BOOL) { mods::manager::set_traversal_option(option, f); });
+    }
+    toggle(gp, @"Automatic wind with the normal sail", ^BOOL { return mods::auto_wind(); },
+           ^(BOOL on) { mods::manager::set_enabled("auto-wind", on); },
+           @"Makes the normal sail behave like the Swift Sail: the wind always blows the way the boat is heading");
+    toggle(gp, @"Quick doors", ^BOOL { return mods::quick_doors(); }, ^(BOOL on) { mods::set_quick_doors(on); },
+           @"Door events (walk-in, opening, closing) run at 4x speed, or Link walks through the doors (below)");
+    toggle(gp, @"        Faster", ^BOOL { return mods::door_mode() == mods::kDoorFaster; },
+           ^(BOOL) { mods::set_door_mode(mods::kDoorFaster); hostui::set("mod.quick-doors.mode", "faster"); });
+    toggle(gp, @"        Walk through", ^BOOL { return mods::door_mode() == mods::kDoorWalk; },
+           ^(BOOL) { mods::set_door_mode(mods::kDoorWalk); hostui::set("mod.quick-doors.mode", "walk"); },
+           @"Dungeon shutters and house doors open as Link walks up; he walks through without the door scene");
+    toggle(gp, @"Jump anywhere (L by default)", ^BOOL { return mods::jump_anywhere(); },
+           ^(BOOL on) { mods::manager::set_enabled("jump-anywhere", on); },
+           @"Choose the button, double jump and automatic ledge jumps in Settings > Mods > Gameplay");
+    toggle(gp, @"Deku Leaf: wave to rise", ^BOOL { return mods::leaf_rise(); },
+           ^(BOOL on) { mods::manager::set_enabled("leaf-rise", on); },
+           @"While gliding, each wave of the leaf lifts Link a little; choose the height in Settings > Mods > Gameplay");
+    toggle(gp, @"Fast forward cutscenes and dialogue (hold ZR by default)", ^BOOL { return mods::fast_forward(); },
+           ^(BOOL on) { mods::manager::set_enabled("fast-forward", on); }, @"Choose the speed, hold button and audio setting in Settings > Mods > Gameplay");
+    toggle(gp, @"Fast scene changes", ^BOOL { return mods::fast_scenes(); }, ^(BOOL on) { mods::set_fast_scenes(on); },
+           @"Fades and loading between areas run at 4x speed; the scenes themselves are not sped up");
+    toggle(gp, @"Instant text", ^BOOL { return mods::instant_text(); }, ^(BOOL on) { mods::manager::set_enabled("instant-text", on); },
+           @"Message boxes show their whole text at once instead of letter by letter");
+    toggle(gp, @"No pauses in texts", ^BOOL { return mods::no_text_pauses(); }, ^(BOOL on) { mods::manager::set_enabled("no-text-pauses", on); },
+           @"Leaves out the short pauses written into some texts");
+    [gp addItem:[NSMenuItem separatorItem]];
+    [gp addItemWithTitle:@"Cheats (save in game to keep them)" action:nil keyEquivalent:@""].enabled = NO;
+    toggle(gp, @"    Give all items", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatItems); },
+           @"Every inventory item, light arrows, deluxe picto box, power bracelets, 4 bottles, 99 arrows and bombs");
+    toggle(gp, @"    Equip Master Sword and Mirror Shield (until reload)", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatSword); });
+    toggle(gp, @"    20 hearts, double magic, 5000 rupees", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatStats); },
+           @"Also refills hearts and magic");
+    toggle(gp, @"    Fill the bags (spoils and bait)", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatBags); },
+           @"Spoils bag and bait bag (if missing), every kind of spoils x99, empty bait slots filled");
+    toggle(gp, @"    All Nintendo Gallery figurines", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatFigurines); },
+           @"Every figurine Carlov makes, in the gallery and in his count (once you are a member: Carlov took a picto). Carlov then leaves his workshop, as in the game's ending; this can't be undone");
+    for (auto [title, which] : {std::pair{@"    Infinite health", mods::kInfHealth}, {@"    Infinite magic", mods::kInfMagic},
+                                {@"    Infinite arrows and bombs", mods::kInfAmmo}, {@"    Infinite rupees", mods::kInfRupees},
+                                {@"    Infinite bait and spoils", mods::kInfBags}, {@"    Infinite swimming", mods::kInfBreath}}) {
+        int bit = which;  // (blocks cannot capture structured bindings)
+        toggle(gp, title, ^BOOL { return mods::infinite(bit); }, ^(BOOL on) { mods::set_infinite(bit, on); });
+    }
+    [gp addItem:[NSMenuItem separatorItem]];
+    NSString* story = @"Can change or break story events: the game may skip or repeat scenes that teach or check this. "
+                      @"Save to a different file first.";
+    [gp addItemWithTitle:@"⚠️ Story cheats (can break story events; use a spare save file)" action:nil keyEquivalent:@""].enabled = NO;
+    toggle(gp, @"    All songs", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatSongs); }, story);
+    toggle(gp, @"    All Triforce shards", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatTriforce); }, story);
+    toggle(gp, @"    Map, compass and boss key (this dungeon)", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatDungeon); }, story);
+    toggle(gp, @"    Add a small key (this dungeon)", ^BOOL { return NO; }, ^(BOOL) { mods::request_cheat(mods::kCheatKey); }, story);
+    gpItem.submenu = gp;
+    mods::mouse_init((__bridge void*)tv);
+
+    // Save States: 5 slots (savestate.cpp); Shift+F1..F5 save, F1..F5 load
     NSMenuItem* ssItem = [bar addItemWithTitle:@"Save States" action:nil keyEquivalent:@""];
     NSMenu* sm = [[NSMenu alloc] initWithTitle:@"Save States"];
     sm.autoenablesItems = NO;
@@ -416,6 +693,12 @@ void install_menu(NSWindow* tv) {
     winItem.submenu = wm;
     NSApp.windowsMenu = wm;  // macOS lists the open windows below
 
+    menu_shortcuts::clear_host_keys(bar);  // Settings... keeps its fixed Cmd+,
+    g_shortcut_menu = [WWShortcutMenu new];
+    NSMenu* shortcuts = [[NSMenu alloc] initWithTitle:@"Shortcuts"];
+    shortcuts.delegate = g_shortcut_menu;
+    [g_shortcut_menu menuNeedsUpdate:shortcuts];
+    [bar addItemWithTitle:@"Shortcuts" action:nil keyEquivalent:@""].submenu = shortcuts;
     NSApp.mainMenu = bar;
     install_overlay_input();  // settings overlay (F1): mouse in the TV window (overlay_appkit.mm)
     update_title();
@@ -427,6 +710,11 @@ void install_menu(NSWindow* tv) {
     });
     // live frame rate: presented frames over the last half second
     [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer*) {
+        static uint32_t shortcutGeneration = 0;
+        if (shortcutGeneration != input_map::generation()) {
+            shortcutGeneration = input_map::generation();
+            [g_shortcut_menu menuNeedsUpdate:shortcuts];
+        }
         static uint64_t last = gx2::flips_presented();
         static CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         uint64_t n = gx2::flips_presented();
@@ -446,17 +734,7 @@ void menu_options_changed() { update_title(); }
 // single-key shortcuts from the game window; true if the key was used
 bool menu_hotkey(uint16_t code) {
     switch (code) {
-    case kVK_ANSI_N: if (render::feature_available(render::kFeatureAniso)) render::set_aniso(!render::aniso()); break;
-    case kVK_ANSI_6: interp::toggle_fps(60); break;
-    case kVK_ANSI_8: if (render::feature_available(render::kFeatureFXAA)) render::set_fxaa(!render::fxaa()); break;
-    case kVK_ANSI_R: cycle_res(); break;
-    case kVK_F12: render::request_capture(); return true;  // and ⌘P, the menu item's shortcut
-    case kVK_F2: case kVK_F3: case kVK_F4: case kVK_F5: case kVK_F6: {  // slots 1..5 (F1: the settings overlay)
-        int slot = code == kVK_F2 ? 1 : code == kVK_F3 ? 2 : code == kVK_F4 ? 3 : code == kVK_F5 ? 4 : 5;
-        if ([NSEvent modifierFlags] & NSEventModifierFlagShift) ss::request_save(slot);
-        else ss::request_load(slot);
-        return true;
-    }
+    case kVK_ANSI_P: case kVK_F12: render::request_capture(); return true;
     case kVK_ANSI_9: {
         // 3 s of sound activity (voice starts), without the frame capture's stall
         char path[96];

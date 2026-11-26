@@ -369,9 +369,6 @@ static HostThread* host_thread(uint32_t t) {
     return it == g_threads.end() ? nullptr : it->second;
 }
 
-struct GuestExit {
-    uint32_t value;
-};
 
 // ---------------------------------------------------------------- save-state freeze
 // A save state is taken (or restored) while every guest thread is parked: blocked in an HLE wait
@@ -1870,3 +1867,43 @@ void threads_ss_targets(ss::Reader r) {
         t->has_target = true;
     }
 }
+
+// the renderer's helpers from the Wind Waker HD engine (hot_wait.h, watchdog, crash reports)
+namespace timebase {
+uint64_t simulation_now() { return now(); }
+}  // namespace timebase
+namespace threads {
+void park_spin_until(std::chrono::steady_clock::time_point tp, void (*before_resume)()) {
+    HostThread* t = t_self;
+    if (t) {
+        t->wait_kind = W_SLEEP;
+        t->wait_obj = 0;
+        t->wst.store(kParked);
+    }
+    block_begin();
+    while (std::chrono::steady_clock::now() < tp) std::this_thread::yield();
+    if (t) park_gate(t);
+    if (before_resume) before_resume();
+    block_end();
+}
+uint32_t diagnostic_count() {
+    std::lock_guard<std::mutex> lock(g_threads_mutex);
+    return uint32_t(g_threads.size());
+}
+bool current_stack_bounds(const Cpu*, uint32_t& bottom, uint32_t& top) {
+    bottom = top = 0;
+    return false;
+}
+void dump_state() {
+    std::unique_lock<std::mutex> lk(g_threads_mutex, std::defer_lock);
+    for (int i = 0; i < 50 && !lk.try_lock(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    LOG("[watchdog] guest threads%s:", lk.owns_lock() ? "" : " (thread list locked: read anyway)");
+    for (auto& [g, t] : g_threads) {
+        if (!t->started || t->exited) continue;
+        const int w = t->wst.load();
+        LOG("[watchdog]   \"%s\" core %u prio %d %s, %s %08X; lr %08X r1 %08X", thread_name(t).c_str(), t->core, t->prio,
+            t->holds_core ? "holds its core" : "no core", w == kParked ? "parked" : w == kRunning ? "running" : "requesting",
+            t->wait_obj, t->cpu.lr, t->cpu.r[1]);
+    }
+}
+}  // namespace threads

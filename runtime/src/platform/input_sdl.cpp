@@ -1,42 +1,184 @@
+#include "platform/process_peak_rss.h"
+#include "platform/present_observer.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#include "phone_rumble.h"
+#include "overlay/hostui.h"
+#include "quest_theater.h"
+#endif
+#include "gfx/display_modes.h"
+#include "android_controller.h"
+#include "../mods/mods.h"
+#ifdef TPHD_HAS_VULKAN
+#include "gfx/vulkan/stutter_trace.h"
+#include "gfx/vulkan/headstart.h"
+namespace gx2 { void checkpoint_vulkan_caches(); void checkpoint_present_observer(); }
+#endif
 // SDL3 keyboard/gamepad input. Stable key IDs preserve existing controls.json mappings.
 #include "input_sdl.h"
+#include "overlay_trace_sdl.h"
+#include "overlay/window_target.h"
+#include "gfx/display_modes.h"
 #include "keycodes.h"
 #include "mouse_sdl.h"
+#include "window_focus.h"
 #include "../input.h"
+#include "../audio_out.h"
 #include "../input_map.h"
+#include "../mouse_bindings.h"
 #include "../mods/builtin.h"
+#include "../mods/mods.h"
+#include "../motion/deck_gyro.h"
 #include "../motion/motion.h"
 #include "../rumble.h"
 #include "../runtime.h"
 #include "../savestate.h"
+#include "../game_hooks.h"
+#include "../screenshot.h"
+#include "../gfx/renderer.h"
 #include "../gfx/vulkan/settings.h"
 #include "../overlay/hostui.h"
 #include "../overlay/overlay.h"
+#include "../overlay/release_gate.h"
+#include "../overlay/text_entry.h"
+#include "../fixed_seed.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cfloat>
 #include <cstring>
-#include <ctime>
-#include <filesystem>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 namespace render { uint64_t frame_count(); }
-namespace gfxvk { bool graphics_hotkey(char key, bool activate); void request_capture(); }
-namespace ax { void start_sound_trace(const char* path, double seconds); }
+namespace gfxvk { bool graphics_hotkey(char key, bool activate); }
+namespace gfx { void display_plus_pressed(); }  // display_modes.cpp: the GamePad screen while paused
 namespace input {
 static std::mutex g_mu;
+static MouseBindings g_mouse_bindings;
+void release_mouse_bindings() { std::lock_guard lk(g_mu); g_mouse_bindings.consume(); }
+void mouse_binding_button(uint64_t device, int button, bool down, bool eligible) {
+    std::lock_guard lk(g_mu); g_mouse_bindings.button(device, button, down, eligible);
+}
+void mouse_binding_wheel(float delta, bool eligible) {
+    std::lock_guard lk(g_mu); g_mouse_bindings.wheel(delta, eligible);
+}
 static bool g_keys[256]={},g_script_keys[256]={};
+static std::atomic<bool> g_gameplay_focus{false},g_window_focus{false};
+bool gameplay_focused(){return g_gameplay_focus.load(std::memory_order_relaxed);}
+bool window_focused(){return g_window_focus.load(std::memory_order_relaxed);}
+// ---- controllers and the focus (issues #267, #406) ------------------------------------------------
+// Controllers drive the game while the TV window or the GamePad window has the focus, and with Controls >
+// "Controller input in the background" on also while another app is in front (window_focus.h). Keyboard
+// and mouse are released on focus loss either way (handle_event, mouse_sdl.cpp).
+// Desktop: SDL reads the controllers always (SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS on) and the rule
+// above is applied here, from the window system's answer: SDL's own filter follows its keyboard focus,
+// which on Windows can stay empty after a click moved the focus from the TV window to the GamePad window
+// (issue #406: the controller stopped until the TV window was clicked again).
+// Android: the app is in front or paused; SDL's own filter stays, the option does nothing.
+bool background_controllers(){
+#ifdef __ANDROID__
+ return false;
+#else
+ return input_map::background_controllers();
+#endif
+}
+static SDL_Window* g_prompt_window=nullptr;
+static SDL_Window* g_gamepad_window=nullptr;
+static std::atomic<window_focus::Front> g_front{window_focus::Front::None};  // main thread writes (update_front)
+static void update_front(){
+#ifdef __ANDROID__
+ g_front.store(SDL_GetKeyboardFocus()?window_focus::Front::TV:window_focus::Front::None,std::memory_order_relaxed);
+#else
+ g_front.store(window_focus::front(g_prompt_window,g_gamepad_window),std::memory_order_relaxed);
+#endif
+}
+static void apply_background_hint(){
+ static int applied=-1;
+ const bool on=background_controllers();
+ if(applied==(int)on)return;
+#ifdef __ANDROID__
+ const char* hint="0";
+#else
+ const char* hint="1";  // the focus rule is applied by controllers_live(), not by SDL
+#endif
+ if(applied<0&&!SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,hint))LOG("[input] background controller hint: %s",SDL_GetError());
+ if(applied>=0||on)LOG("[input] controller input in the background: %s",on?"on":"off");
+ applied=on;
+}
+// the controllers reach the game now: a game window has the focus, or the background option is on
+static bool controllers_live(){return window_focus::controllers(g_front.load(std::memory_order_relaxed),background_controllers());}
+// controller buttons, sticks and motion samples as SDL delivers them: desktop through controllers_live()
+// (SDL reads them in the background there); Android as before, SDL's own filter only
+#ifdef __ANDROID__
+static bool controller_values_live(){return true;}
+#else
+static bool controller_values_live(){return controllers_live();}
+#endif
 static PadState g_pad;
 static float g_values[input_map::kPadCount]={};
 static bool g_touch=false;static float g_tx=0,g_ty=0;
 static std::map<SDL_JoystickID,SDL_Gamepad*> g_controllers;
+static overlay::DeviceGates<SDL_JoystickID> g_gates;  // update(): one per device, see overlay/release_gate.h
+static std::vector<SDL_JoystickID> g_order;  // connect order: the oldest still present is dominant
 static std::set<SDL_JoystickID> g_rumble_controllers;  // the ones that have a rumble motor
-static SDL_Window* g_prompt_window=nullptr;
-void set_prompt_window(SDL_Window* window){g_prompt_window=window;}
+// Steam Deck (motion/deck_gyro.h, issue #566): the built-in controller, opened for its gyro only while
+// Steam Input's virtual pad is connected. Never in g_controllers: no buttons, sticks, triggers, rumble,
+// prompts or Controller details from it. Under g_pads_mu (declared below) like g_controllers.
+static std::map<SDL_JoystickID,SDL_Gamepad*> g_sensor_only;
+static bool g_deck_gyro=false;           // prepare_deck_gyro: a Steam Deck, TPHD_DECK_GYRO not 0
+static bool g_deck_reported=false;       // the one fallback line was logged
+static SDL_JoystickID g_active_pad=0;    // update(): the controller in use (main thread)
+// Only the integration fixture opts synthetic WUP-028 identity in; touch pads stay excluded.
+#ifdef TPHD_TEST_VIRTUAL_GAMEPAD_DETECTION
+static bool test_virtual_gamepad_detection(){return getenv("TPHD_TEST_VIRTUAL_GAMEPAD_DETECTION")!=nullptr;}
+#else
+static bool test_virtual_gamepad_detection(){return false;}
+#endif
+// per-controller bindings (input_map profiles) and Controller details: what identifies each pad
+struct PadIdentity { std::string guid, name; bool is_virtual = false; input::ControllerInfo info; };
+static std::map<SDL_JoystickID,input_map::StartGate> g_start_gates;
+static std::map<SDL_JoystickID,PadIdentity> g_ident;  // under g_pads_mu
+static std::vector<input::ControllerInfo> g_infos;    // the latest poll, under g_mu
+static std::atomic<uint32_t> g_touch_virt{0};         // the on-screen Jump / Moon jump buttons
+static std::set<SDL_JoystickID> g_offer_pending;      // new controllers: the setup is offered on their first press
+#ifdef __ANDROID__
+// Android: TouchControls announced a real game controller (ControllerHintPolicy): only then is a pad
+// offered the setup (a keyboard with d-pad keys that SDL lists as a gamepad never is)
+static std::atomic<bool> g_controller_announced{false};
+extern "C" JNIEXPORT void JNICALL Java_org_wwhdrecomp_tphd_TouchControls_nativeControllerSetupOffer(JNIEnv*, jclass) {
+ g_controller_announced=true;
+}
+#endif
+static void update_overlay_window(SDL_Window* focus);
+void set_gamepad_window(SDL_Window* window){g_gamepad_window=window;update_overlay_window(SDL_GetKeyboardFocus());}
+static bool game_window(SDL_WindowID id){return (g_prompt_window&&id==SDL_GetWindowID(g_prompt_window))||(g_gamepad_window&&id==SDL_GetWindowID(g_gamepad_window));}
+static const char* window_name(SDL_WindowID id){return g_prompt_window&&id==SDL_GetWindowID(g_prompt_window)?"TV":g_gamepad_window&&id==SDL_GetWindowID(g_gamepad_window)?"GamePad":"other";}
+static std::function<void(bool,std::u16string)> g_pending,g_done;
+static std::u16string g_initial,g_text;
+static int g_max_len=0,g_pending_max_len=0;
+static std::string g_previous_title;
+void set_prompt_window(SDL_Window* window){g_prompt_window=window;update_overlay_window(SDL_GetKeyboardFocus());}
+static void update_overlay_window(SDL_Window* focus) {
+ using namespace overlay::window_target;
+ static const bool follow = gamescope_session();
+ if(!follow)return; // desktop/macOS keep the original TV destination and avoid window queries
+ auto visible=[](SDL_Window* w){
+  if(!w || (SDL_GetWindowFlags(w)&(SDL_WINDOW_HIDDEN|SDL_WINDOW_MINIMIZED)))return false;
+  int width=0,height=0;SDL_GetWindowSizeInPixels(w,&width,&height);
+  return width>=16 && height>=16; // overlay::frame cannot draw below this size
+ };
+ const Window focused=focus==g_prompt_window&&focus?Window::TV:focus==g_gamepad_window&&focus?Window::GamePad:Window::None;
+ const Window target=choose(follow,g_gamepad_window&&gfx::drc_window_wanted(),focused,visible(g_prompt_window),visible(g_gamepad_window));
+ selected.store(target);
+ if(target==Window::None && overlay::is_open())overlay::set_open(false);
+}
+bool text_prompt_active(){return (bool)g_done;}
 static int keycode(SDL_Scancode code) {
  switch(code) {
  case SDL_SCANCODE_A: return kVK_ANSI_A;
@@ -149,47 +291,67 @@ static int keycode(SDL_Scancode code) {
  }
 }
 void set_touch(bool down,float x,float y){std::lock_guard lk(g_mu);g_touch=down;g_tx=x;g_ty=y;}
-void release_keys(){std::lock_guard lk(g_mu);memset(g_keys,0,sizeof g_keys);g_touch=false;}
+void set_touch_virtual(uint32_t bits){g_touch_virt.store(bits,std::memory_order_relaxed);}
+std::vector<ControllerInfo> controllers(){std::lock_guard lk(g_mu);return g_infos;}
+void release_keys(){std::lock_guard lk(g_mu);g_mouse_bindings.consume();memset(g_keys,0,sizeof g_keys);g_touch=false;}
 void held_keys(bool* keys){std::lock_guard lk(g_mu);for(int i=0;i<256;i++)keys[i]=g_keys[i]||g_script_keys[i];}
 void controller_values(float* out){std::lock_guard lk(g_mu);std::copy(std::begin(g_values),std::end(g_values),out);}
 void host_controller_values(float* out){controller_values(out);}
-// settings overlay (overlay/overlay.h): keys, mouse and wheel of the TV window. True = the overlay took
+// settings overlay (overlay/overlay.h): keys from both game windows; pointer from the selected overlay window. True = the overlay took
 // the event (F1, or anything while it is open).
 static int overlay_mods(SDL_Keymod m){
  return (m&SDL_KMOD_SHIFT?overlay::kShift:0)|(m&SDL_KMOD_CTRL?overlay::kCtrl:0)|(m&SDL_KMOD_ALT?overlay::kAlt:0)|(m&SDL_KMOD_GUI?overlay::kSuper:0);
 }
 static bool overlay_event(const SDL_Event& event){
  if(!g_prompt_window)return false;
- const SDL_WindowID tv=SDL_GetWindowID(g_prompt_window);
+ const auto target=overlay::window_target::selected.load();
+ SDL_Window* pointer=target==overlay::window_target::Window::GamePad?g_gamepad_window:
+                     target==overlay::window_target::Window::TV?g_prompt_window:nullptr;
+ const SDL_WindowID pointerId=pointer?SDL_GetWindowID(pointer):0;
  switch(event.type){
  case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP:{
-  if(event.key.windowID!=tv)return false;
+  if(!game_window(event.key.windowID))return false;
   int code=keycode(event.key.scancode);
-  return code>=0&&overlay::key(code,event.type==SDL_EVENT_KEY_DOWN,event.key.repeat,overlay_mods(event.key.mod));
+  // paste in an overlay text field: Dear ImGui reads the clipboard text the host passes here
+  if(event.type==SDL_EVENT_KEY_DOWN&&event.key.scancode==SDL_SCANCODE_V&&(event.key.mod&(SDL_KMOD_CTRL|SDL_KMOD_GUI))&&overlay::wants_text()){
+   char* clip=SDL_GetClipboardText();overlay::set_clipboard_text(clip?clip:"");SDL_free(clip);
+  }
+  return code>=0&&overlay::key(code,event.type==SDL_EVENT_KEY_DOWN,event.key.repeat,overlay_mods(event.key.mod), {event.key.windowID,event.key.timestamp,window_name(event.key.windowID)});
  }
+ case SDL_EVENT_TEXT_INPUT: return overlay::text(event.text.text);  // typed into an overlay text field
  case SDL_EVENT_MOUSE_MOTION:{
-  if(event.motion.windowID!=tv)return false;
-  if((event.motion.state&SDL_BUTTON_RMASK)&&!overlay::captures())mods::builtin::mouse_look(event.motion.xrel,event.motion.yrel);  // the mouse camera
-  int w=1,h=1;SDL_GetWindowSize(g_prompt_window,&w,&h);
-  return overlay::mouse_move(event.motion.x/std::max(1,w),event.motion.y/std::max(1,h));
+  if(!pointer || event.motion.windowID!=pointerId)return false;
+  if(pointer==g_prompt_window&&(event.motion.state&SDL_BUTTON_RMASK)&&!overlay::captures())mods::builtin::mouse_look(event.motion.xrel,event.motion.yrel);  // the mouse camera
+  int w=1,h=1;SDL_GetWindowSize(pointer,&w,&h);
+  return overlay::mouse_move(event.motion.x/std::max(1,w),event.motion.y/std::max(1,h), event.motion.which == SDL_TOUCH_MOUSEID);
  }
  case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:{
-  if(event.button.windowID!=tv)return false;
-  int b=event.button.button==SDL_BUTTON_LEFT?0:event.button.button==SDL_BUTTON_RIGHT?1:event.button.button==SDL_BUTTON_MIDDLE?2:-1;
+  if(!pointer || event.button.windowID!=pointerId)return false;
+  int b=event.button.button==SDL_BUTTON_LEFT?0:event.button.button==SDL_BUTTON_RIGHT?1:event.button.button==SDL_BUTTON_MIDDLE?2:event.button.button==SDL_BUTTON_X1?3:event.button.button==SDL_BUTTON_X2?4:-1;
   if(b<0)return overlay::captures();
-  int w=1,h=1;SDL_GetWindowSize(g_prompt_window,&w,&h);
-  overlay::mouse_move(event.button.x/std::max(1,w),event.button.y/std::max(1,h));
-  return overlay::mouse_button(b,event.type==SDL_EVENT_MOUSE_BUTTON_DOWN);
+  int w=1,h=1;SDL_GetWindowSize(pointer,&w,&h);
+  overlay::mouse_move(event.button.x/std::max(1,w),event.button.y/std::max(1,h), event.button.which == SDL_TOUCH_MOUSEID);
+  return overlay::mouse_button(b,event.type==SDL_EVENT_MOUSE_BUTTON_DOWN, event.button.which == SDL_TOUCH_MOUSEID);
  }
  case SDL_EVENT_MOUSE_WHEEL:{
-  if(event.wheel.windowID!=tv)return false;
+  if(!pointer || event.wheel.windowID!=pointerId)return false;
   float y=event.wheel.y,x=event.wheel.x;if(event.wheel.direction==SDL_MOUSEWHEEL_FLIPPED){x=-x;y=-y;}
   return overlay::mouse_wheel(x,y);
+ }
+ case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+  if(pointer && event.window.windowID==pointerId)overlay::mouse_move(-FLT_MAX,-FLT_MAX);
+  return false;
+ case SDL_EVENT_WINDOW_MOUSE_ENTER:{
+  if(!pointer || event.window.windowID!=pointerId)return false;
+  float x,y;SDL_GetMouseState(&x,&y);
+  int w=1,h=1;SDL_GetWindowSize(pointer,&w,&h);
+  overlay::mouse_move(x/std::max(1,w),y/std::max(1,h));
+  return false;
  }
  default:return false;
  }
 }
-static PadState keyboard_state(bool host){bool keys[256];for(int i=0;i<256;i++)keys[i]=(host&&g_keys[i])||g_script_keys[i];return input_map::keyboard_state(input_map::current(),keys);}
+static PadState keyboard_state(bool host){bool keys[256];for(int i=0;i<256;i++)keys[i]=(host&&g_keys[i])||g_script_keys[i];return g_mouse_bindings.read(input_map::current(), false, keys, screenshot::key_down, true);}
 // ---- rumble -----------------------------------------------------------------------------------
 // The game's requests (VPADControlMotor / WPADControlMotor in runtime/src/hle) are kept by
 // rumble.h; update() sets the motors from them on the main thread, with the rest of the input. A
@@ -197,7 +359,8 @@ static PadState keyboard_state(bool host){bool keys[256];for(int i=0;i<256;i++)k
 // requests by more than kRumbleRefreshMs; should the main loop stall (SDL ends a rumble only while
 // it pumps events), a watchdog thread stops the motors after kRumbleStallMs.
 // The motors are still while the option is off, the settings overlay is open (the game sees no
-// input then), no game window has the keyboard (SDL reads no controllers in the background), and
+// input then), neither the TV nor the GamePad window has the focus (the controllers are idle then; with
+// "Controller input in the background" on they keep running there, as the game plays on), and
 // from the moment the process ends (quit, exit, crash): it ends without SDL_Quit, and XInput and
 // HIDAPI controllers keep the last motor level they were sent after it.
 constexpr Uint32 kRumbleRefreshMs=150,kRumbleStallMs=300;
@@ -206,6 +369,9 @@ static std::map<SDL_JoystickID,Uint16> g_rumble_sent;  // the level each control
 static std::atomic<bool> g_rumble_quit{false};
 static std::atomic<Uint64> g_rumble_update_ms{0};  // SDL_GetTicks of the latest update
 static void rumble_all_locked(Uint16 level,Uint32 ms){
+ // after SDL_Quit (a host that shuts SDL down, the tests) the gamepads are gone: an atexit or the
+ // watchdog must not touch them (SDL 3.4 frees them; it crashed input_sdl_test at exit on Linux)
+ if(!SDL_WasInit(SDL_INIT_GAMEPAD))return;
  for(auto id:g_rumble_controllers){
   auto i=g_controllers.find(id);
   if(i==g_controllers.end()||!SDL_GamepadConnected(i->second))continue;
@@ -215,13 +381,47 @@ static void rumble_all_locked(Uint16 level,Uint32 ms){
   sent=level;
  }
 }
+#ifdef __ANDROID__
+static void phone_rumble_level(Uint16 level) {
+ static phone_rumble::Refresh refresh;
+ if(!refresh.send(level,SDL_GetTicks()))return;
+ auto* env=static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+ if(!env)return;
+ jobject activity=static_cast<jobject>(SDL_GetAndroidActivity());
+ if(!activity)return;
+ jclass cls=env->GetObjectClass(activity);
+ if(cls){
+  if(jmethodID method=env->GetStaticMethodID(cls,"phoneRumble","(I)V"))env->CallStaticVoidMethod(cls,method,(jint)level);
+  env->DeleteLocalRef(cls);
+ }
+ if(env->ExceptionCheck())env->ExceptionClear();
+ env->DeleteLocalRef(activity);
+}
+#endif
 static void apply_rumble(){
  g_rumble_update_ms=SDL_GetTicks();
+#ifdef __ANDROID__
+ const auto mode=phone_rumble::choice.load();
+ // Avoid the touch-visibility clock query for phone-off/controller-only play.
+ const bool touch=phone_rumble::touch_selected(mode!=phone_rumble::kOff && gfx::g_touch_controls,
+                  phone_rumble::last_input_touch.load()) && gfx::touch_buttons_visible();
+ const bool phone=phone_rumble::allowed(mode,touch,!g_rumble_controllers.empty());
+ if(!phone)phone_rumble_level(0);
+ if((g_rumble_controllers.empty()&&!phone)||g_rumble_quit)return;
+#else
  if(g_rumble_controllers.empty()||g_rumble_quit)return;  // no controller with a motor: nothing to do
+#endif
  // the share of "on" over the next host frame (the motor spins up and down slower than that)
  float level=rumble::host_level(1000000/60);
- if(overlay::is_open()||!SDL_GetKeyboardFocus())level=0;  // the game cannot stop it from here
+ if(overlay::is_open()||!controllers_live())level=0;  // the game cannot stop it from here
+#ifdef __ANDROID__
+ if(phone)phone_rumble_level((Uint16)(std::clamp(level,0.f,1.f)*0xFFFFu));
+#endif
  std::lock_guard lk(g_pads_mu);
+ g_rumble_update_ms=SDL_GetTicks();  // with the motors, under the lock: the watchdog decides on both at once
+#ifdef __ANDROID__
+ if(!phone_rumble::controller_allowed(mode))level=0;  // Rumble on: This device
+#endif
  rumble_all_locked((Uint16)(std::clamp(level,0.f,1.f)*0xFFFFu),kRumbleRefreshMs);
 }
 static void rumble_watchdog(){
@@ -229,6 +429,9 @@ static void rumble_watchdog(){
   SDL_Delay(100);
   if(SDL_GetTicks()-g_rumble_update_ms<kRumbleStallMs)continue;
   std::lock_guard lk(g_pads_mu);
+  // again under the lock: an update may have run between the check above and here, and the level it
+  // just sent must stand (stopping it raced the update: input_sdl_test on a busy Windows runner)
+  if(SDL_GetTicks()-g_rumble_update_ms<kRumbleStallMs)continue;
   if(std::any_of(g_rumble_sent.begin(),g_rumble_sent.end(),[](auto& s){return s.second!=0;})){
    LOG("[rumble] the main loop stalls: motors stopped");
    rumble_all_locked(0,0);  // the next update runs them again
@@ -267,22 +470,29 @@ static void set_sensors_locked(SDL_Gamepad* pad,bool on){
  if(on&&!(g&&a))LOG("[gyro] %s: turning its motion sensors on failed: %s",SDL_GetGamepadName(pad),SDL_GetError());
  if(on)g_sensor_seen[SDL_GetGamepadID(pad)]=SDL_GetTicks();
 }
+// the controllers and the sensor-only devices (g_pads_mu held)
+static std::vector<std::pair<SDL_JoystickID,SDL_Gamepad*>> motion_pads_locked(){
+ std::vector<std::pair<SDL_JoystickID,SDL_Gamepad*>> v(g_controllers.begin(),g_controllers.end());
+ v.insert(v.end(),g_sensor_only.begin(),g_sensor_only.end());
+ return v;
+}
 static void update_sensors(){
  const bool want=motion::wants_controller_sensors();
  std::lock_guard lk(g_pads_mu);
- int n=0;for(auto [id,pad]:g_controllers)if(SDL_GamepadConnected(pad)&&has_motion(pad))n++;
+ const auto pads=motion_pads_locked();
+ int n=0;for(auto [id,pad]:pads)if(SDL_GamepadConnected(pad)&&has_motion(pad))n++;
  motion::set_gyro_controllers(n);
  static bool focused=true;
- const bool focus=SDL_GetKeyboardFocus()!=nullptr;
+ const bool focus=controllers_live();  // (the background option: SDL keeps sending samples there)
  if(focus!=focused){
   focused=focus;
   if(focus)for(auto& [id,t]:g_sensor_seen)t=SDL_GetTicks();  // events were paused: a fresh start for the watchdog
-  if(g_sensors_on)LOG("[gyro] the game window %s the focus%s",focus?"has":"lost",focus?"":": SDL pauses controller events until it is back");
+  if(g_sensors_on)LOG("[gyro] %s",focus?"controller events reach the game again":"the game window lost the focus: SDL pauses controller events until it is back");
  }
  if(want==g_sensors_on){
   if(!want||!focus||getenv("TPHD_NO_HOST_INPUT"))return;
   const uint64_t now=SDL_GetTicks();
-  for(auto [id,pad]:g_controllers){
+  for(auto [id,pad]:pads){
    if(!SDL_GamepadConnected(pad)||!has_motion(pad))continue;
    uint64_t& seen=g_sensor_seen[id];uint64_t& kick=g_sensor_kick[id];
    if(now-seen<2000||now-kick<5000)continue;
@@ -293,23 +503,324 @@ static void update_sensors(){
   return;
  }
  g_sensors_on=want;g_accel.clear();
- for(auto [id,pad]:g_controllers)set_sensors_locked(pad,want);
+ for(auto [id,pad]:pads)set_sensors_locked(pad,want);
  if(want)LOG("[gyro] controller motion sensors on (%d controller(s) with a gyro)",n);
+}
+// a sensor-only Deck controller's gyro: only while the controller in use has none of its own (two gyros
+// would fight over the aim); one line says which device delivers the gyro whenever that changes
+static bool sensor_only_feeds(SDL_JoystickID which){
+ if(!g_sensor_only.contains(which))return true;
+ bool known=false,motion=false;const char* name=nullptr;
+ if(auto i=g_controllers.find(g_active_pad);g_active_pad&&i!=g_controllers.end()){known=true;motion=has_motion(i->second);name=SDL_GetGamepadName(i->second);}
+ const bool feeds=deck_gyro::sensor_only_feeds(known,motion);
+ static int logged=-1;
+ if(logged!=(int)feeds){
+  logged=feeds;
+  if(feeds)LOG("[gyro] Steam Deck: Controller gyro reads the built-in controller (id %u, sensors only; the buttons come from %s)",
+               (unsigned)which,known?(name?name:"the controller in use"):"Steam Input's virtual pad");
+  else LOG("[gyro] Steam Deck: Controller gyro reads %s (it has its own gyro); the built-in controller's is left out",name?name:"the controller in use");
+ }
+ return feeds;
 }
 static void sensor_event(const SDL_GamepadSensorEvent& e){
  if(e.sensor==SDL_SENSOR_ACCEL){g_accel[e.which]={e.data[0],e.data[1],e.data[2]};return;}
  if(e.sensor!=SDL_SENSOR_GYRO)return;
+ if(!sensor_only_feeds(e.which))return;
  auto a=g_accel.find(e.which);if(a==g_accel.end())return;
  motion::controller_sample((uint64_t)e.which,e.sensor_timestamp,e.data,a->second.data());
 }
-static void open_controller(SDL_JoystickID id){
+#ifdef __ANDROID__
+// The device sensors are independent of gamepads. SDL reports natural-screen axes;
+// remap them to the shown screen, then to the existing flat-controller fusion frame.
+// No sensor subsystem/handles are opened on the default Off path.
+static SDL_Sensor* g_device_gyro=nullptr;
+static SDL_Sensor* g_device_accel=nullptr;
+static bool g_device_attempted=false,g_device_subsystem=false,g_device_foreground=true,g_device_accel_seen=false;
+static std::array<float,3> g_device_acceleration{};
+static int g_device_rotation=-1;
+static int orientation_quarters(SDL_DisplayOrientation orientation){
+ switch(orientation){
+ case SDL_ORIENTATION_PORTRAIT:return 0;
+ case SDL_ORIENTATION_LANDSCAPE:return 1;
+ case SDL_ORIENTATION_PORTRAIT_FLIPPED:return 2;
+ case SDL_ORIENTATION_LANDSCAPE_FLIPPED:return 3;
+ default:return -1;
+ }
+}
+static void close_device_sensors(){
+ if(g_device_gyro)SDL_CloseSensor(g_device_gyro);
+ if(g_device_accel)SDL_CloseSensor(g_device_accel);
+ g_device_gyro=g_device_accel=nullptr;
+ if(g_device_subsystem)SDL_QuitSubSystem(SDL_INIT_SENSOR);
+ g_device_subsystem=false;g_device_accel_seen=false;g_device_rotation=-1;
+ motion::device_reset();
+}
+static void update_device_sensors(){
+ SDL_Window* focused=motion::wants_device_sensors()?SDL_GetKeyboardFocus():nullptr;
+ const bool want=focused&&g_device_foreground&&
+                 !getenv("TPHD_NO_HOST_INPUT")&&!overlay::blocks_input();
+ if(!want){
+  if(g_device_attempted){close_device_sensors();g_device_attempted=false;}
+  return;
+ }
+ if(!g_device_attempted){
+  g_device_attempted=true;
+  g_device_subsystem=SDL_InitSubSystem(SDL_INIT_SENSOR);
+  if(g_device_subsystem){
+   int count=0;auto* ids=SDL_GetSensors(&count);
+   for(int i=0;i<count;i++){
+    const auto type=SDL_GetSensorTypeForID(ids[i]);
+    if(type==SDL_SENSOR_GYRO&&!g_device_gyro)g_device_gyro=SDL_OpenSensor(ids[i]);
+    if(type==SDL_SENSOR_ACCEL&&!g_device_accel)g_device_accel=SDL_OpenSensor(ids[i]);
+   }
+   SDL_free(ids);
+  }
+  const bool available=g_device_gyro&&g_device_accel;
+  motion::set_device_sensors_available(available);
+  if(!available){LOG("[gyro] this device has no usable gyro/accelerometer pair: %s",SDL_GetError());close_device_sensors();return;}
+  LOG("[gyro] this device's motion sensors on");
+ }
+ if(!g_device_gyro||!g_device_accel)return;
+ auto display=SDL_GetDisplayForWindow(focused);
+ if(!display)display=SDL_GetPrimaryDisplay();
+ const int natural=orientation_quarters(SDL_GetNaturalDisplayOrientation(display));
+ const int current=orientation_quarters(SDL_GetCurrentDisplayOrientation(display));
+ const int rotation=natural<0||current<0?-1:(current-natural+4)%4;
+ if(rotation!=g_device_rotation){
+  // A bias/gravity estimate in the old axes cannot be carried into the new ones.
+  // Leave the virtual GamePad pose alone, discard pending turns and await fresh acceleration.
+  motion::device_reset();g_device_accel_seen=false;g_device_rotation=rotation;
+ }
+}
+static void device_sensor_event(const SDL_SensorEvent& e){
+ if(!g_device_gyro||!g_device_accel||g_device_rotation<0||!g_device_foreground||
+    !SDL_GetKeyboardFocus()||overlay::blocks_input()||getenv("TPHD_NO_HOST_INPUT")||!motion::wants_device_sensors())return;
+ if(e.which==SDL_GetSensorID(g_device_accel)){
+  std::copy_n(e.data,3,g_device_acceleration.begin());g_device_accel_seen=true;return;
+ }
+ if(e.which!=SDL_GetSensorID(g_device_gyro)||!g_device_accel_seen)return;
+ const auto g=motion::device_to_sdl({e.data[0],e.data[1],e.data[2]},g_device_rotation);
+ const auto a=motion::device_to_sdl({g_device_acceleration[0],g_device_acceleration[1],g_device_acceleration[2]},g_device_rotation);
+ const float gyro[3]={g.x,g.y,g.z},accel[3]={a.x,a.y,a.z};
+ motion::device_sample(e.sensor_timestamp,gyro,accel);
+}
+#endif
+// What a pad has printed on its face buttons, in the order kPadA, kPadB, kPadX, kPadY: south, east,
+// west, north
+static void pad_labels(SDL_Gamepad* pad,input_map::FaceLabel out[4]){
+ using FL=input_map::FaceLabel;
+ auto label=[&](SDL_GamepadButton b)->FL{
+  switch(SDL_GetGamepadButtonLabel(pad,b)){
+  case SDL_GAMEPAD_BUTTON_LABEL_A:return FL::kA;
+  case SDL_GAMEPAD_BUTTON_LABEL_B:return FL::kB;
+  case SDL_GAMEPAD_BUTTON_LABEL_X:return FL::kX;
+  case SDL_GAMEPAD_BUTTON_LABEL_Y:return FL::kY;
+  case SDL_GAMEPAD_BUTTON_LABEL_CROSS:return FL::kCross;
+  case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE:return FL::kCircle;
+  case SDL_GAMEPAD_BUTTON_LABEL_SQUARE:return FL::kSquare;
+  case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE:return FL::kTriangle;
+  default:return FL::kUnknown;}};
+ out[0]=label(SDL_GAMEPAD_BUTTON_SOUTH);out[1]=label(SDL_GAMEPAD_BUTTON_EAST);
+ out[2]=label(SDL_GAMEPAD_BUTTON_WEST);out[3]=label(SDL_GAMEPAD_BUTTON_NORTH);
+}
+static bool pad_gamecube(SDL_Gamepad* pad){
+ return input_map::is_gamecube(SDL_GetGamepadType(pad)==SDL_GAMEPAD_TYPE_GAMECUBE,SDL_GetGamepadVendor(pad),SDL_GetGamepadProduct(pad));
+}
+// What the dominant pad (first connected still present) has printed on its face buttons (issue #78's
+// Automatic preset)
+static void dominant_labels(input_map::FaceLabel out[4]){
+ using FL=input_map::FaceLabel;
+ for(int i=0;i<4;i++)out[i]=FL::kUnknown;
  std::lock_guard lk(g_pads_mu);
- if(g_controllers.contains(id))return;
- if(auto* pad=SDL_OpenGamepad(id)){g_controllers[id]=pad;
-  LOG("[input] controller: %s (%04x:%04x)",SDL_GetGamepadName(pad)?SDL_GetGamepadName(pad):"?",SDL_GetGamepadVendor(pad),SDL_GetGamepadProduct(pad));
+ for(SDL_JoystickID id:g_order){
+  if(SDL_IsJoystickVirtual(id)&&!test_virtual_gamepad_detection())continue;  // #88's on-screen pad is not a pad to follow for labels
+  auto i=g_controllers.find(id);if(i==g_controllers.end())continue;
+  SDL_Gamepad* pad=i->second;
+#ifdef __ANDROID__
+  // Android keyboards with D-pad keys can be exposed by SDL as gamepads (qwerty2).
+  // They have no complete face cluster and must not decide another pad's labels.
+  if(!SDL_GamepadHasButton(pad,SDL_GAMEPAD_BUTTON_SOUTH) || !SDL_GamepadHasButton(pad,SDL_GAMEPAD_BUTTON_EAST) ||
+     !SDL_GamepadHasButton(pad,SDL_GAMEPAD_BUTTON_WEST) || !SDL_GamepadHasButton(pad,SDL_GAMEPAD_BUTTON_NORTH))continue;
+#endif
+  pad_labels(pad,out);
+  return;  // one pad decides, the first connected
+ }
+}
+// outside g_pads_mu: input_map may write controls.json
+static void note_dominant_labels(){
+ input_map::FaceLabel labels[4];dominant_labels(labels);input_map::note_face_labels(labels);
+ struct Candidate {std::string guid,name;bool detected,pc;};
+ std::vector<Candidate> candidates;bool detected=false;
+ {
+  std::lock_guard lk(g_pads_mu);
+  for(auto id:g_order){
+   if(SDL_IsJoystickVirtual(id)&&!test_virtual_gamepad_detection())continue;
+   auto it=g_controllers.find(id);if(it==g_controllers.end())continue;
+   auto* pad=it->second;
+   const bool type=SDL_GetGamepadType(pad)==SDL_GAMEPAD_TYPE_GAMECUBE;
+   const bool gc=pad_gamecube(pad);
+   if(candidates.empty())detected=gc;
+   // SDL's GameCube type uses AXBY positions. Older PC database entries use ABXY.
+   const bool pc=!type && !(SDL_GetGamepadVendor(pad)==0x057e && SDL_GetGamepadProduct(pad)==0x0337);
+   if(auto who=g_ident.find(id);who!=g_ident.end())candidates.push_back({who->second.guid,who->second.name,gc,pc});
+  }
+ }
+ input_map::note_gamecube(detected);
+ auto m=input_map::current();
+ bool changed=false;
+ for(const auto& c:candidates)changed|=input_map::auto_gamecube(m,c.guid,c.name,c.detected,c.pc);
+ if(changed)input_map::set_current(m);
+}
+// ---- Steam Deck: the built-in controller next to Steam Input (motion/deck_gyro.h, issue #566) ----
+void prepare_deck_gyro(bool steam_deck){
+ const char* env=getenv("TPHD_DECK_GYRO");
+ g_deck_gyro=deck_gyro::enabled(steam_deck,env);
+ if(!g_deck_gyro){
+  if(steam_deck)LOG("[gyro] Steam Deck: the built-in controller's gyro next to Steam Input is off (TPHD_DECK_GYRO=%s)",env?env:"");
+  return;
+ }
+ auto read_file=[](const std::string& path){
+  std::string out;
+  if(FILE* f=fopen(path.c_str(),"rb")){char b[4096];size_t n;while((n=fread(b,1,sizeof b,f))>0)out.append(b,n);fclose(f);}
+  return out;};
+ const auto p=deck_gyro::prepare(true,[](const char* name){return (const char*)getenv(name);},read_file);
+ for(const auto& [name,value]:p.set){
+  // SDL reads these as hints (an override hint wins over the environment) and, for the ignore lists, also
+  // straight from the C library's environment (SDL_getenv_unsafe): SDL_setenv_unsafe sets that one and
+  // SDL's own copy, the hint the rest
+  SDL_setenv_unsafe(name.c_str(),value.c_str(),1);
+  SDL_SetHintWithPriority(name.c_str(),value.c_str(),SDL_HINT_OVERRIDE);
+ }
+ LOG("[gyro] Steam Deck: the built-in controller may open next to Steam Input's virtual pad for its gyro (%s; SDL's HIDAPI "
+     "Steam Deck driver on; TPHD_DECK_GYRO=0 turns this off)",p.was_ignored?"taken off Steam's controller ignore list":"Steam did not hide it");
+}
+// every connected gamepad, but `gone` (being removed)
+static std::vector<deck_gyro::Pad> present_pads(SDL_JoystickID gone=0){
+ std::vector<deck_gyro::Pad> v;
+ int n=0;SDL_JoystickID* ids=SDL_GetGamepads(&n);
+ for(int i=0;i<n;i++)if(ids[i]!=gone)v.push_back({(uint32_t)ids[i],SDL_GetGamepadVendorForID(ids[i]),SDL_GetGamepadProductForID(ids[i])});
+ SDL_free(ids);
+ return v;
+}
+static deck_gyro::Role deck_role(SDL_JoystickID id,SDL_JoystickID gone=0){
+ if(!g_deck_gyro)return deck_gyro::Role::kController;
+ const deck_gyro::Pad pad{(uint32_t)id,SDL_GetGamepadVendorForID(id),SDL_GetGamepadProductForID(id)};
+ return deck_gyro::role(true,pad,present_pads(gone));
+}
+// g_pads_mu held
+static void open_sensor_only_locked(SDL_JoystickID id){
+ SDL_Gamepad* pad=SDL_OpenGamepad(id);
+ if(!pad){
+  LOG("[gyro] Steam Deck: opening the built-in controller for its gyro failed (%s): Controller gyro as before (Steam Input's virtual pad has no gyro)",SDL_GetError());
+  g_deck_reported=true;return;
+ }
+ g_sensor_only[id]=pad;g_deck_reported=true;
+ const bool motion=has_motion(pad);
+ LOG("[gyro] Steam Deck: built-in controller opened for its gyro only (id %u%s); its buttons stay with Steam Input's virtual pad",
+     (unsigned)id,motion?"":", but SDL reports no gyro and accelerometer for it: Controller gyro as before");
+ if(g_sensors_on)set_sensors_locked(pad,true);
+}
+static void open_controller(SDL_JoystickID id);
+static void close_controller(SDL_JoystickID id);
+// after a controller came or went: a Deck controller that should change its role (Steam's virtual pad
+// came or went) is closed and opened again in the new one
+static void rebalance_deck(SDL_JoystickID gone=0){
+ if(!g_deck_gyro)return;
+ std::vector<SDL_JoystickID> flip;
+ {std::lock_guard lk(g_pads_mu);
+  for(const auto& p:present_pads(gone)){
+   const bool sensor=deck_role(p.id,gone)==deck_gyro::Role::kSensorOnly;
+   if((sensor&&g_controllers.contains(p.id))||(!sensor&&g_sensor_only.contains(p.id)))flip.push_back(p.id);
+  }}
+ for(SDL_JoystickID id:flip){
+  LOG("[gyro] Steam Deck: the built-in controller becomes %s",deck_role(id,gone)==deck_gyro::Role::kSensorOnly?
+      "a sensor-only device (Steam Input's virtual pad connected)":"the normal controller (no Steam Input virtual pad)");
+  close_controller(id);open_controller(id);
+ }
+}
+// one line when Steam Input's virtual pad is there but the Deck's controller never shows up (5 s)
+static void deck_watch(){
+ if(!g_deck_gyro||g_deck_reported)return;
+ static uint64_t since=0;
+ bool steam=false;
+ {std::lock_guard lk(g_pads_mu);
+  if(!g_sensor_only.empty()){g_deck_reported=true;return;}
+  for(auto [id,pad]:g_controllers)if(deck_gyro::is_steam_virtual_pad(SDL_GetGamepadVendor(pad),SDL_GetGamepadProduct(pad)))steam=true;}
+ if(!steam){since=0;return;}
+ if(!since)since=SDL_GetTicks();
+ if(SDL_GetTicks()-since<5000)return;
+ g_deck_reported=true;
+ LOG("[gyro] Steam Deck: the built-in controller did not show up next to Steam Input's virtual pad: Controller gyro has no "
+     "sensors to read (as before #566); Steam's gyro to mouse (Gyro source: Mouse) or a Cemuhook server still work");
+}
+static void open_controller(SDL_JoystickID id){
+#ifdef __ANDROID__
+ if(!SDL_IsJoystickVirtual(id))phone_rumble::last_input_touch=false;
+#endif
+ std::lock_guard lk(g_pads_mu);
+ if(g_controllers.contains(id)||g_sensor_only.contains(id))return;
+ if(deck_role(id)==deck_gyro::Role::kSensorOnly){open_sensor_only_locked(id);return;}
+#ifdef __ANDROID__
+ if(android_controller::odin(SDL_GetGamepadVendorForID(id),SDL_GetGamepadProductForID(id))) {
+  if(char* original=SDL_GetGamepadMappingForID(id)) {
+   LOG("[input] Odin SDL mapping before correction: %s",original);
+   const auto corrected=android_controller::mapping(SDL_GetGamepadVendorForID(id),SDL_GetGamepadProductForID(id),original);
+   if(SDL_AddGamepadMapping(corrected.c_str())>=0)LOG("[input] applied Odin 2020:0111 Nintendo face-position mapping");
+   else LOG("[input] Odin mapping correction failed: %s",SDL_GetError());
+   SDL_free(original);
+  }
+ }
+#endif
+ if(auto* pad=SDL_OpenGamepad(id)){g_controllers[id]=pad;g_order.push_back(id);
+  // every connected device is listed: the host combines all of them (strongest input wins), so a
+  // second device (e.g. Steam Input's virtual pad next to the physical one) shows up in bug reports
+  const char* name=SDL_GetGamepadName(pad);
+  LOG("[input] controller connected: %s (id %u, vendor %04X, product %04X, type %d)",name?name:"?",(unsigned)id,
+      SDL_GetGamepadVendor(pad),SDL_GetGamepadProduct(pad),(int)SDL_GetGamepadType(pad));
+#ifdef __ANDROID__
+  char* mapping=SDL_GetGamepadMapping(pad);
+  LOG("[input] SDL controller face labels: id=%u south=%d east=%d west=%d north=%d mapping=%s",(unsigned)id,
+      (int)SDL_GetGamepadButtonLabel(pad,SDL_GAMEPAD_BUTTON_SOUTH),
+      (int)SDL_GetGamepadButtonLabel(pad,SDL_GAMEPAD_BUTTON_EAST),
+      (int)SDL_GetGamepadButtonLabel(pad,SDL_GAMEPAD_BUTTON_WEST),
+      (int)SDL_GetGamepadButtonLabel(pad,SDL_GAMEPAD_BUTTON_NORTH),mapping?mapping:"?");
+  SDL_free(mapping);
+#endif
   // asking for a rumble of zero intensity also tells us whether the controller has a motor
   if(SDL_RumbleGamepad(pad,0,0,0))g_rumble_controllers.insert(id);
-  if(g_sensors_on)set_sensors_locked(pad,true);}
+  if(g_sensors_on)set_sensors_locked(pad,true);
+  PadIdentity& who=g_ident[id];
+  char guid[33]={};SDL_GUIDToString(SDL_GetGamepadGUIDForID(id),guid,sizeof guid);
+  who.guid=guid;who.name=name?name:"";who.is_virtual=SDL_IsJoystickVirtual(id);
+  input::ControllerInfo& c=who.info;
+  c.id=id;c.guid=who.guid;c.name=who.name;c.is_virtual=who.is_virtual;
+  c.vendor=SDL_GetGamepadVendor(pad);c.product=SDL_GetGamepadProduct(pad);c.version=SDL_GetGamepadProductVersion(pad);
+  if(const char* t=SDL_GetGamepadStringForType(SDL_GetGamepadType(pad)))c.type=t;
+  if(const char* p=SDL_GetGamepadPath(pad))c.path=p;
+  if(const char* sn=SDL_GetGamepadSerial(pad))c.serial=sn;
+  const SDL_PropertiesID props=SDL_GetGamepadProperties(pad);
+  c.rumble=SDL_GetBooleanProperty(props,SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN,false)||g_rumble_controllers.contains(id);
+  c.trigger_rumble=SDL_GetBooleanProperty(props,SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN,false);
+  c.led=SDL_GetBooleanProperty(props,SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN,false)||SDL_GetBooleanProperty(props,SDL_PROP_GAMEPAD_CAP_MONO_LED_BOOLEAN,false);
+  c.gyro=SDL_GamepadHasSensor(pad,SDL_SENSOR_GYRO);c.accel=SDL_GamepadHasSensor(pad,SDL_SENSOR_ACCEL);
+  if(SDL_Joystick* j=SDL_GetGamepadJoystick(pad)){c.buttons=SDL_GetNumJoystickButtons(j);c.axes=SDL_GetNumJoystickAxes(j);c.hats=SDL_GetNumJoystickHats(j);}
+  c.touchpads=SDL_GetNumGamepadTouchpads(pad);
+  auto label=[&](SDL_GamepadButton b)->uint8_t{
+   switch(SDL_GetGamepadButtonLabel(pad,b)){
+   case SDL_GAMEPAD_BUTTON_LABEL_A:return (uint8_t)input_map::FaceLabel::kA;
+   case SDL_GAMEPAD_BUTTON_LABEL_B:return (uint8_t)input_map::FaceLabel::kB;
+   case SDL_GAMEPAD_BUTTON_LABEL_X:return (uint8_t)input_map::FaceLabel::kX;
+   case SDL_GAMEPAD_BUTTON_LABEL_Y:return (uint8_t)input_map::FaceLabel::kY;
+   case SDL_GAMEPAD_BUTTON_LABEL_CROSS:return (uint8_t)input_map::FaceLabel::kCross;
+   case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE:return (uint8_t)input_map::FaceLabel::kCircle;
+   case SDL_GAMEPAD_BUTTON_LABEL_SQUARE:return (uint8_t)input_map::FaceLabel::kSquare;
+   case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE:return (uint8_t)input_map::FaceLabel::kTriangle;
+   default:return 0;}};
+  c.labels[0]=label(SDL_GAMEPAD_BUTTON_SOUTH);c.labels[1]=label(SDL_GAMEPAD_BUTTON_EAST);
+  c.labels[2]=label(SDL_GAMEPAD_BUTTON_WEST);c.labels[3]=label(SDL_GAMEPAD_BUTTON_NORTH);
+  // a new controller (no bindings of its own, not declined) is offered the setup when it is first used
+  if(!who.is_virtual&&input_map::setup_offer_due(input_map::current(),who.guid,who.name,false))g_offer_pending.insert(id);
+  LOG("[input] controller %s: guid %s%s",who.name.c_str(),guid,input_map::profile_index(input_map::current(),who.guid,who.name)>=0?", its own bindings":"");}
 }
 const char* steam_video_driver(const char* steam_env,const char* steam_app_id,const char* wayland_display,const char* display){
  const bool steam=(steam_env&&!strcmp(steam_env,"1"))||(steam_app_id&&*steam_app_id);
@@ -324,16 +835,86 @@ void set_controller_hints(){
  }
 #endif
 }
+static void close_controller(SDL_JoystickID id){
+ {std::lock_guard lk(g_pads_mu);
+  if(auto s=g_sensor_only.find(id);s!=g_sensor_only.end()){SDL_CloseGamepad(s->second);g_sensor_only.erase(s);LOG("[gyro] Steam Deck: built-in controller (sensors only) closed: id %u",(unsigned)id);}
+  auto i=g_controllers.find(id);if(i!=g_controllers.end()){SDL_CloseGamepad(i->second);g_controllers.erase(i);LOG("[input] controller disconnected: id %u",(unsigned)id);}
+  std::erase(g_order,id);
+  g_rumble_controllers.erase(id);g_rumble_sent.erase(id);g_accel.erase(id);g_start_gates.erase(id);g_ident.erase(id);g_offer_pending.erase(id);
+  g_sensor_seen.erase(id);g_sensor_kick.erase(id);}
+ motion::controller_gone(id);
+ note_dominant_labels();  // the dominant pad may have changed
+}
+#ifdef __ANDROID__
+extern "C" JNIEXPORT void JNICALL Java_org_libsdl_app_SDLControllerManager_nativeRequestDeviceRefresh(JNIEnv* env, jclass type) {
+ static std::atomic<bool> queued{false};
+ if(queued.exchange(true))return;
+ auto global=(jclass)env->NewGlobalRef(type);
+ if(!global){queued=false;return;}
+ hostui::post([global] {
+  queued=false;
+  auto* env=(JNIEnv*)SDL_GetAndroidJNIEnv();
+  // Match SDL's existing lock order. Calling Java's synchronized enumeration
+  // from the UI listener directly could deadlock against SDL's input pump.
+  SDL_LockJoysticks();
+  const auto method=env->GetStaticMethodID(global,"pollInputDevices","()V");
+  if(method)env->CallStaticVoidMethod(global,method);
+  const bool failed=env->ExceptionCheck();
+  if(failed)env->ExceptionClear();
+  SDL_UnlockJoysticks();
+  env->DeleteGlobalRef(global);
+  if(failed){LOG("[input] Android controller refresh failed");return;}
+  int count=0;auto* ids=SDL_GetGamepads(&count);
+  for(int i=0;i<count;++i)open_controller(ids[i]);
+  SDL_free(ids);note_dominant_labels();
+ });
+}
+#endif
 void init(){
+ tphd_trace::sink = [](const char* line) { LOG("[overlay-trace] %s",line); };
+ if(!tphd_trace::handoff()) LOG("[overlay] diagnostic mouse handoff disabled (TPHD_OVERLAY_MOUSE_HANDOFF=0)");
  input_map::load_startup();
+ apply_background_hint();  // before the controllers open (SDL also follows a later change)
  // TPHD_NO_GAMEPAD only hides the GamePad screen window; TPHD_NO_CONTROLLERS turns off host controllers
  if(!getenv("TPHD_NO_CONTROLLERS")) {
   if(!SDL_InitSubSystem(SDL_INIT_GAMEPAD)){LOG("[input] SDL gamepad initialization: %s",SDL_GetError());return;}
   int count=0;auto* ids=SDL_GetGamepads(&count);for(int i=0;i<count;i++)open_controller(ids[i]);SDL_free(ids);
+  rebalance_deck();
+  note_dominant_labels();  // before the first read, so Automatic is settled at startup
   SDL_AddEventWatch(rumble_quit_watch,nullptr);
   atexit(stop_rumble_now);  // std::exit: the game's exit(), its main thread returned
   std::thread(rumble_watchdog).detach();
  }
+}
+static std::string utf8(const std::u16string& text){
+ std::string out;
+ for(size_t i=0;i<text.size();i++){
+  uint32_t c=text[i];if(c>=0xD800&&c<=0xDBFF&&i+1<text.size()&&text[i+1]>=0xDC00&&text[i+1]<=0xDFFF)c=0x10000+((c-0xD800)<<10)+(text[++i]-0xDC00);
+  if(c<0x80)out.push_back((char)c);
+  else if(c<0x800){out.push_back((char)(0xC0|(c>>6)));out.push_back((char)(0x80|(c&63)));}
+  else if(c<0x10000){out.push_back((char)(0xE0|(c>>12)));out.push_back((char)(0x80|((c>>6)&63)));out.push_back((char)(0x80|(c&63)));}
+  else{out.push_back((char)(0xF0|(c>>18)));out.push_back((char)(0x80|((c>>12)&63)));out.push_back((char)(0x80|((c>>6)&63)));out.push_back((char)(0x80|(c&63)));}
+ }return out;
+}
+// The game's other windows (the GamePad window, where "Use the GamePad to input" invites a click) take
+// the typing too: text input only on the TV window lost every key typed after clicking the GamePad.
+static std::vector<std::pair<SDL_Window*,std::string>> g_other_titles;
+static void other_windows_text_input(bool on){
+ if(on){g_other_titles.clear();int n=0;if(SDL_Window** ws=SDL_GetWindows(&n)){for(int i=0;i<n;i++)if(ws[i]!=g_prompt_window){g_other_titles.push_back({ws[i],SDL_GetWindowTitle(ws[i])});SDL_StartTextInput(ws[i]);}SDL_free(ws);}}
+ else{for(auto& [w,t]:g_other_titles){SDL_StopTextInput(w);SDL_SetWindowTitle(w,t.c_str());}g_other_titles.clear();}
+}
+static void show_prompt(){
+ const std::string title="Enter text (Enter confirms, Escape cancels): "+utf8(g_text);
+ if(g_prompt_window)SDL_SetWindowTitle(g_prompt_window,title.c_str());
+ for(auto& [w,t]:g_other_titles)SDL_SetWindowTitle(w,title.c_str());
+}
+// std::exchange, not std::move: libc++ leaves a moved-from std::function set, which kept the
+// prompt "active" after the first text (keys swallowed, later prompts never opened).
+static void finish_prompt(bool ok){
+ auto done=std::exchange(g_done,nullptr);auto text=std::move(g_text);
+ if(g_prompt_window){SDL_StopTextInput(g_prompt_window);SDL_SetWindowTitle(g_prompt_window,g_previous_title.c_str());}
+ other_windows_text_input(false);
+ release_keys();if(done)done(ok,std::move(text));
 }
 // Some controllers (GameSir) also register a virtual touch screen and a keyboard with Android and
 // send touches and keys for their buttons (mapping modes of the maker's app). Touches only count
@@ -350,128 +931,394 @@ bool touch_from_controller(SDL_TouchID id){
  (void)id;return false;
 #endif
 }
-// debug: TPHD_TEST_POST_KEYS=300:F1,410:Down,420:Return,430:K/30 (held 30 frames) pushes key presses at TV
-// frames into SDL's event queue, as gfx/input.mm does on macOS: they take the real path in hidden test runs
-// and reach only the settings overlay.
+// debug: TPHD_TEST_POST_KEYS=300:F1,410:Down,420:Return,430:K/30 (held 30 frames),500:Text=Tetra pushes key
+// presses (and typed text) at TV frames into SDL's event queue, as gfx/input.mm does on macOS: they take the
+// real path in hidden test runs and reach only the settings overlay and the game's text prompt.
+// Mouse1..Mouse5 click in the TV window (the mouse camera captures the pointer; needs host input);
+// Mouse1@0.04:0.5 clicks at that point of the TV window (0..1 from its top left; default its top left corner).
 static constexpr Uint64 kTestEventTime=4242;  // timestamp that marks them
 static bool test_event(const SDL_Event& e){return e.common.timestamp==kTestEventTime;}
 static void post_test_keys(){
- struct Post{uint64_t frame;SDL_Scancode code;bool down;};
+ struct Post{uint64_t frame;SDL_Scancode code;bool down;std::string text;SDL_Keymod mods=SDL_KMOD_NONE;Uint8 button=0;float fx=-1,fy=-1;};
  static std::vector<Post> posts=[]{
   std::vector<Post> v;const char* e=getenv("TPHD_TEST_POST_KEYS");
   for(const char* p=e;p&&*p;){
    char* end;uint64_t f=strtoull(p,&end,10);if(*end!=':')break;p=end+1;
    size_t len=strcspn(p,",");std::string k(p,len);p+=len+(p[len]==',');
+   if(k.rfind("Text=",0)==0){v.push_back({f,SDL_SCANCODE_UNKNOWN,true,k.substr(5)});continue;}
    uint64_t hold=0;if(size_t sl=k.find('/');sl!=std::string::npos){hold=strtoull(k.c_str()+sl+1,nullptr,10);k.resize(sl);}
+   SDL_Keymod mods=SDL_KMOD_NONE;
+   for(;;){
+    if(k.rfind("Shift+",0)==0){mods=SDL_Keymod(mods|SDL_KMOD_SHIFT);k=k.substr(6);}
+    else if(k.rfind("Ctrl+",0)==0){mods=SDL_Keymod(mods|SDL_KMOD_CTRL);k=k.substr(5);}
+    else if(k.rfind("Alt+",0)==0){mods=SDL_Keymod(mods|SDL_KMOD_ALT);k=k.substr(4);}
+    else if(k.rfind("Cmd+",0)==0){mods=SDL_Keymod(mods|SDL_KMOD_GUI);k=k.substr(4);}
+    else break;
+   }
+   float fx=-1,fy=-1;if(size_t at=k.find('@');at!=std::string::npos){if(sscanf(k.c_str()+at+1,"%f:%f",&fx,&fy)!=2)fx=fy=-1;k.resize(at);}
    int code=input_map::key_from_id(k);SDL_Scancode sc=SDL_SCANCODE_UNKNOWN;
+   if(code>=input_map::kMouse1&&code<input_map::kMouse1+5){
+    static constexpr Uint8 kButtons[]={SDL_BUTTON_LEFT,SDL_BUTTON_RIGHT,SDL_BUTTON_MIDDLE,SDL_BUTTON_X1,SDL_BUTTON_X2};
+    const Uint8 button=kButtons[code-input_map::kMouse1];
+    v.push_back({f,sc,true,{},mods,button,fx,fy});v.push_back({f+hold,sc,false,{},mods,button,fx,fy});continue;
+   }
    for(int i=0;i<SDL_SCANCODE_COUNT&&code!=input_map::kNoKey;i++)if(keycode((SDL_Scancode)i)==code){sc=(SDL_Scancode)i;break;}
    if(sc==SDL_SCANCODE_UNKNOWN){LOG("[input] TPHD_TEST_POST_KEYS: unknown key %s",k.c_str());continue;}
-   v.push_back({f,sc,true});v.push_back({f+hold,sc,false});
+   v.push_back({f,sc,true,{},mods});v.push_back({f+hold,sc,false,{},mods});
   }
   std::stable_sort(v.begin(),v.end(),[](const Post& a,const Post& b){return a.frame<b.frame;});
   return v;
  }();
- static size_t next=0;
+ static size_t next=0;static std::deque<std::string> texts;  // SDL keeps the text pointer
  for(;next<posts.size()&&render::frame_count()>=posts[next].frame;next++){
   const Post& p=posts[next];SDL_Event e{};e.common.timestamp=kTestEventTime;
-  e.type=p.down?SDL_EVENT_KEY_DOWN:SDL_EVENT_KEY_UP;e.key.scancode=p.code;e.key.down=p.down;e.key.windowID=g_prompt_window?SDL_GetWindowID(g_prompt_window):0;
-  LOG("[input] test key %s%s at frame %llu",SDL_GetScancodeName(p.code),p.down?" down":" up",(unsigned long long)render::frame_count());
+  if(!p.text.empty()){texts.push_back(p.text);e.type=SDL_EVENT_TEXT_INPUT;e.text.windowID=g_prompt_window?SDL_GetWindowID(g_prompt_window):0;e.text.text=texts.back().c_str();}
+  else if(p.button){
+   e.type=p.down?SDL_EVENT_MOUSE_BUTTON_DOWN:SDL_EVENT_MOUSE_BUTTON_UP;e.button.button=p.button;e.button.down=p.down;e.button.which=1;
+   e.button.windowID=g_prompt_window?SDL_GetWindowID(g_prompt_window):0;
+   if(p.fx>=0&&g_prompt_window){int w=0,h=0;SDL_GetWindowSize(g_prompt_window,&w,&h);e.button.x=p.fx*float(w);e.button.y=p.fy*float(h);}
+   LOG("[input] test mouse button %d %s at frame %llu (%.0f, %.0f)",p.button,p.down?"down":"up",(unsigned long long)render::frame_count(),double(e.button.x),double(e.button.y));
+   SDL_PushEvent(&e);continue;
+  }
+  else{e.type=p.down?SDL_EVENT_KEY_DOWN:SDL_EVENT_KEY_UP;e.key.scancode=p.code;e.key.down=p.down;e.key.mod=p.mods;e.key.windowID=g_prompt_window?SDL_GetWindowID(g_prompt_window):0;}
+  LOG("[input] test %s %s%s at frame %llu",p.text.empty()?"key":"text",p.text.empty()?SDL_GetScancodeName(p.code):p.text.c_str(),p.text.empty()?(p.down?" down":" up"):"",(unsigned long long)render::frame_count());
   SDL_PushEvent(&e);
  }
 }
+// debug: TPHD_TEST_VIRTUAL_PAD=2000-2010:a,2100-2105:start attaches an SDL virtual gamepad and holds its
+// buttons (SDL gamepad button names) during TV frame ranges (script frames with TPHD_TEST_FIXED_SEED, as
+// TPHD_PRESS). Unlike TPHD_PRESS the presses take SDL's own
+// path and the host's focus rule (window_focus.h; issue #267: a hidden run has no focus, so they reach the
+// game only with controller input in the background on; issue #406: with SDL_VIDEO_DRIVER=offscreen a shown
+// window takes the focus, so a shown GamePad window holds it). Just before the first range a window focus
+// loss is posted for the TV window, as the window manager sends it. Needs host input (no TPHD_NO_HOST_INPUT); to leave real
+// controllers out, start with SDL_JOYSTICK_HIDAPI=0 SDL_JOYSTICK_MFI=0 SDL_JOYSTICK_IOKIT=0 (macOS).
+static void test_virtual_pad(){
+ struct Hold{uint64_t from,to;SDL_GamepadButton button;};
+ static const std::vector<Hold> holds=[]{
+  std::vector<Hold> v;const char* e=getenv("TPHD_TEST_VIRTUAL_PAD");
+  for(const char* p=e;p&&*p;){
+   char* end;const uint64_t a=strtoull(p,&end,10);if(*end!='-')break;
+   const uint64_t b=strtoull(end+1,&end,10);if(*end!=':')break;p=end+1;
+   const size_t len=strcspn(p,",");const std::string name(p,len);p+=len+(p[len]==',');
+   const SDL_GamepadButton button=SDL_GetGamepadButtonFromString(name.c_str());
+   if(button==SDL_GAMEPAD_BUTTON_INVALID){LOG("[input] TPHD_TEST_VIRTUAL_PAD: unknown button %s",name.c_str());continue;}
+   v.push_back({a,b,button});
+  }
+  return v;
+ }();
+ static SDL_Joystick* pad=nullptr;static bool failed=false;
+ if(holds.empty()||failed||!SDL_WasInit(SDL_INIT_GAMEPAD))return;
+ if(!pad){
+  SDL_VirtualJoystickDesc d;SDL_INIT_INTERFACE(&d);
+  d.type=SDL_JOYSTICK_TYPE_GAMEPAD;d.naxes=SDL_GAMEPAD_AXIS_COUNT;d.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;d.name="TPHD test virtual pad";
+  const SDL_JoystickID id=SDL_AttachVirtualJoystick(&d);
+  pad=id?SDL_OpenJoystick(id):nullptr;
+  LOG("[input] test virtual pad %u %s",(unsigned)id,pad?"attached":SDL_GetError());
+  if(!pad){failed=true;return;}
+ }
+ const uint64_t frame=fixed_seed::script_frame(render::frame_count());  // as TPHD_PRESS (TPHD_TEST_FIXED_SEED: from the boot's anchor)
+ static bool focusPosted=false;
+ if(!focusPosted&&g_prompt_window&&frame+1>=holds.front().from){
+  focusPosted=true;SDL_Event e{};e.type=SDL_EVENT_WINDOW_FOCUS_LOST;e.window.windowID=SDL_GetWindowID(g_prompt_window);SDL_PushEvent(&e);
+  LOG("[input] test virtual pad: focus loss posted at frame %llu (a window has the keyboard: %s; controller input in the background: %s)",
+      (unsigned long long)frame,SDL_GetKeyboardFocus()?"yes":"no",background_controllers()?"on":"off");
+ }
+ static bool held[SDL_GAMEPAD_BUTTON_COUNT]={};
+ bool want[SDL_GAMEPAD_BUTTON_COUNT]={};
+ for(const Hold& h:holds)if(frame>=h.from&&frame<=h.to)want[h.button]=true;
+ for(int b=0;b<SDL_GAMEPAD_BUTTON_COUNT;b++)if(want[b]!=held[b]){
+  held[b]=want[b];SDL_SetJoystickVirtualButton(pad,b,want[b]);
+  LOG("[input] test virtual pad: %s %s at frame %llu",SDL_GetGamepadStringForButton((SDL_GamepadButton)b),want[b]?"down":"up",(unsigned long long)frame);
+ }
+}
+// The overlay's text prompt (overlay/text_entry.h) while the menu is not over it: typed text (SDL text
+// input, input method composition) and the keys of every game window. True = the prompt took the event.
+static bool text_entry_event(const SDL_Event& event){
+ if(!text_entry::active()||overlay::is_open())return false;
+ if(getenv("TPHD_NO_HOST_INPUT")&&!test_event(event))return false;
+ switch(event.type){
+ case SDL_EVENT_TEXT_INPUT:text_entry::text(event.text.text);return true;
+ case SDL_EVENT_TEXT_EDITING:text_entry::preedit(event.edit.text);return true;
+ case SDL_EVENT_KEY_DOWN:case SDL_EVENT_KEY_UP:{
+  int code=keycode(event.key.scancode);
+  return code>=0&&overlay::key(code,event.type==SDL_EVENT_KEY_DOWN,event.key.repeat,overlay_mods(event.key.mod), {event.key.windowID,event.key.timestamp,window_name(event.key.windowID)});
+ }
+ default:return false;
+ }
+}
+int physical_keycode(int scancode) { return keycode(static_cast<SDL_Scancode>(scancode)); }
 void handle_event(const SDL_Event& event){
+ // Defer focus loss until update(), after the event queue drains: a TV -> GamePad
+ // handoff must move the menu rather than close it between the loss and gain events.
+ if(event.type==SDL_EVENT_WINDOW_FOCUS_GAINED)
+  update_overlay_window(SDL_GetWindowFromID(event.window.windowID));
+ else if(event.type==SDL_EVENT_WINDOW_HIDDEN || event.type==SDL_EVENT_WINDOW_MINIMIZED ||
+           event.type==SDL_EVENT_WINDOW_SHOWN || event.type==SDL_EVENT_WINDOW_RESTORED)
+  update_overlay_window(SDL_GetKeyboardFocus());
+#ifdef __ANDROID__
+ if(event.type==SDL_EVENT_WILL_ENTER_BACKGROUND||event.type==SDL_EVENT_TERMINATING){
+  g_device_foreground=false;close_device_sensors();g_device_attempted=false;
+ }
+ if(event.type==SDL_EVENT_DID_ENTER_FOREGROUND)g_device_foreground=true;
+ if(event.type==SDL_EVENT_DISPLAY_ORIENTATION)update_device_sensors();
+ if(event.type==SDL_EVENT_SENSOR_UPDATE){device_sensor_event(event.sensor);return;}
+#endif
+ if((event.type==SDL_EVENT_AUDIO_DEVICE_ADDED||event.type==SDL_EVENT_AUDIO_DEVICE_REMOVED||event.type==SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED)&&!event.adevice.recording)audio::flush();
+#ifdef __ANDROID__
+ // Showing touch buttons alone does not select phone feedback. Actual touch-pad input
+ // selects it; physical-controller or keyboard input deselects the phone again.
+ if(event.type==SDL_EVENT_KEY_DOWN ||
+    (event.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN && !SDL_IsJoystickVirtual(event.gbutton.which)) ||
+    (event.type==SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int(event.gaxis.value))>8192 && !SDL_IsJoystickVirtual(event.gaxis.which)))
+  phone_rumble::last_input_touch=false;
+#endif
+ if (event.type==SDL_EVENT_MOUSE_REMOVED) {
+  std::lock_guard lk(g_mu);g_mouse_bindings.remove_device(event.mdevice.which);
+ }
+ if (!getenv("TPHD_NO_HOST_INPUT")) {
+  const bool eligible = false;  // mouse bindings act while the mouse camera holds the pointer: TP HD has none
+  if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN || event.type==SDL_EVENT_MOUSE_BUTTON_UP) {
+   int b=event.button.button==SDL_BUTTON_LEFT?0:event.button.button==SDL_BUTTON_RIGHT?1:event.button.button==SDL_BUTTON_MIDDLE?2:event.button.button==SDL_BUTTON_X1?3:event.button.button==SDL_BUTTON_X2?4:-1;
+   if (b>=0 && event.button.which!=SDL_TOUCH_MOUSEID && game_window(event.button.windowID) &&
+       overlay::pointer_shortcut(input_map::kMouse1+b,event.type==SDL_EVENT_MOUSE_BUTTON_DOWN)) return;
+   mouse_binding_button(event.button.which,b,event.type==SDL_EVENT_MOUSE_BUTTON_DOWN,
+       eligible && event.button.which != SDL_TOUCH_MOUSEID && event.button.windowID==SDL_GetWindowID(g_prompt_window));
+  }
+  if(event.type==SDL_EVENT_MOUSE_WHEEL) {
+   float y=event.wheel.y; if(event.wheel.direction==SDL_MOUSEWHEEL_FLIPPED)y=-y;
+   if (y!=0 && event.wheel.which!=SDL_TOUCH_MOUSEID && game_window(event.wheel.windowID) &&
+       overlay::pointer_shortcut(y>0?input_map::kWheelUp:input_map::kWheelDown,true)) return;
+   mouse_binding_wheel(y,eligible && event.wheel.which != SDL_TOUCH_MOUSEID && event.wheel.windowID==SDL_GetWindowID(g_prompt_window));
+  }
+ }
  if(overlay::captures())mods::update_mouse();
  else if(mods::handle_mouse_event(event))return;
- if(event.type==SDL_EVENT_GAMEPAD_ADDED&&!getenv("TPHD_NO_CONTROLLERS"))open_controller(event.gdevice.which);
- if(event.type==SDL_EVENT_GAMEPAD_REMOVED){std::lock_guard lk(g_pads_mu);auto i=g_controllers.find(event.gdevice.which);if(i!=g_controllers.end()){SDL_CloseGamepad(i->second);g_controllers.erase(i);}g_rumble_controllers.erase(event.gdevice.which);g_rumble_sent.erase(event.gdevice.which);g_accel.erase(event.gdevice.which);g_sensor_seen.erase(event.gdevice.which);g_sensor_kick.erase(event.gdevice.which);motion::controller_gone(event.gdevice.which);}
- if(event.type==SDL_EVENT_GAMEPAD_SENSOR_UPDATE){g_sensor_seen[event.gsensor.which]=SDL_GetTicks();if(!getenv("TPHD_NO_HOST_INPUT")&&!overlay::blocks_input())sensor_event(event.gsensor);return;}
- if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST)release_keys();
- if(getenv("TPHD_NO_HOST_INPUT")&&!test_event(event))return;
- if(overlay_event(event)||test_event(event))return;  // posted test keys reach only the overlay
- // Save states belong to the game window, not auxiliary controls/text windows.
- if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP) &&
-    g_prompt_window && event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
-    event.key.scancode>=SDL_SCANCODE_F2 && event.key.scancode<=SDL_SCANCODE_F6){
-  // F2..F6 are slots 1..5 (F1 is the settings overlay's): the key loads, Shift+the key saves
-  if(event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat){
-   const int slot=int(event.key.scancode-SDL_SCANCODE_F2)+1;
-   if(event.key.mod&SDL_KMOD_SHIFT)ss::request_save(slot);
-   else ss::request_load(slot);
+ if(event.type==SDL_EVENT_GAMEPAD_ADDED&&!getenv("TPHD_NO_CONTROLLERS")){open_controller(event.gdevice.which);rebalance_deck();note_dominant_labels();}
+ if(event.type==SDL_EVENT_GAMEPAD_REMOVED){close_controller(event.gdevice.which);rebalance_deck(event.gdevice.which);}
+ // a device SDL sees only as a joystick (no gamepad mapping) is not used; say so for bug reports (#556)
+ if(event.type==SDL_EVENT_JOYSTICK_ADDED&&!SDL_IsGamepad(event.jdevice.which)){
+  const char* n=SDL_GetJoystickNameForID(event.jdevice.which);
+  LOG("[input] joystick without a gamepad mapping, not used: %s (vendor %04X, product %04X)",n?n:"?",
+      SDL_GetJoystickVendorForID(event.jdevice.which),SDL_GetJoystickProductForID(event.jdevice.which));}
+ if(event.type==SDL_EVENT_GAMEPAD_SENSOR_UPDATE){g_sensor_seen[event.gsensor.which]=SDL_GetTicks();if(!getenv("TPHD_NO_HOST_INPUT")&&!overlay::blocks_input()&&controller_values_live())sensor_event(event.gsensor);return;}
+ static const bool trace=getenv("TPHD_OVERLAY_TRACE")&&std::string(getenv("TPHD_OVERLAY_TRACE"))=="1";
+ if(trace&&(event.type==SDL_EVENT_WINDOW_FOCUS_LOST||event.type==SDL_EVENT_WINDOW_FOCUS_GAINED))
+  LOG("[overlay] focus %s window %s id %u timestamp %llu",event.type==SDL_EVENT_WINDOW_FOCUS_LOST?"lost":"gained",window_name(event.window.windowID),event.window.windowID,(unsigned long long)event.window.timestamp);
+ if(trace&&(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP)&&(event.key.scancode==SDL_SCANCODE_F1||event.key.scancode==SDL_SCANCODE_ESCAPE))
+  LOG("[overlay] key %s %s window %s id %u timestamp %llu repeat %d",SDL_GetScancodeName(event.key.scancode),event.type==SDL_EVENT_KEY_DOWN?"down":"up",window_name(event.key.windowID),event.key.windowID,(unsigned long long)event.key.timestamp,event.key.repeat);
+ if(event.type==SDL_EVENT_WINDOW_FOCUS_LOST){release_keys();overlay::focus_lost();}
+ if(text_entry_event(event))return;
+ if(g_done){
+  if(event.type==SDL_EVENT_KEY_DOWN){
+   if(event.key.scancode==SDL_SCANCODE_RETURN){finish_prompt(true);return;}
+   if(event.key.scancode==SDL_SCANCODE_ESCAPE){finish_prompt(false);return;}
+   if(event.key.scancode==SDL_SCANCODE_BACKSPACE&&!g_text.empty()){char16_t c=g_text.back();g_text.pop_back();if(c>=0xDC00&&c<=0xDFFF&&!g_text.empty()&&g_text.back()>=0xD800&&g_text.back()<=0xDBFF)g_text.pop_back();show_prompt();}
   }
+  if(event.type==SDL_EVENT_TEXT_INPUT){
+   const unsigned char* p=(const unsigned char*)event.text.text;
+   while(*p){uint32_t c=*p++;int rest=0;if(c>=0xF0){c&=7;rest=3;}else if(c>=0xE0){c&=15;rest=2;}else if(c>=0xC0){c&=31;rest=1;}while(rest--&&*p)c=(c<<6)|(*p++&63);
+    size_t units=c>0xFFFF?2:1;if(g_text.size()+units>(size_t)g_max_len)break;
+    if(c>0xFFFF){c-=0x10000;g_text.push_back((char16_t)(0xD800+(c>>10)));g_text.push_back((char16_t)(0xDC00+(c&1023)));}else g_text.push_back((char16_t)c);
+   }show_prompt();
+  }return;
+ }
+ if(getenv("TPHD_NO_HOST_INPUT")&&!test_event(event))return;
+#ifdef __ANDROID__
+ // Android's Back (the navigation bar's back button or the back gesture) opens and closes Settings, like F1 on
+ // desktop: the one control every Android device has (#215). SDL passes it on as AC_BACK; backend.cpp traps it
+ // so Android does not close the app. Left alone while a text prompt is open (the game's name entry).
+ if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP)&&event.key.scancode==SDL_SCANCODE_AC_BACK&&
+    !text_entry::active()&&!overlay::wants_text()){
+  // a dialog in Settings closes first (as Esc closes it), then the menu
+  if(overlay::dialog_open())overlay::key(kVK_Escape,event.type==SDL_EVENT_KEY_DOWN,event.key.repeat,0);
+  else if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat)overlay::set_open(!overlay::is_open(),overlay::OpenReason::API);
   return;
  }
- // Debugging captures, as the AppKit host has them: F12 or Ctrl+P (Cmd+P on macOS) captures the next frame
- // (to captures/), 9 records 3 s of sound activity (voice starts) without the frame capture's stall.
- if(event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && g_prompt_window &&
-    event.key.windowID==SDL_GetWindowID(g_prompt_window)){
-  const SDL_Keymod mods=event.key.mod&(SDL_KMOD_CTRL|SDL_KMOD_ALT|SDL_KMOD_GUI|SDL_KMOD_SHIFT);
-#ifdef __APPLE__
-  const SDL_Keymod shortcut=SDL_KMOD_GUI;
-#else
-  const SDL_Keymod shortcut=SDL_KMOD_CTRL;
 #endif
-  if((event.key.scancode==SDL_SCANCODE_F12&&!mods)||
-     (event.key.scancode==SDL_SCANCODE_P&&(mods&shortcut)&&!(mods&~shortcut))){
-   gfxvk::request_capture();
-   return;
-  }
-  if(event.key.scancode==SDL_SCANCODE_9&&!mods){
-   std::error_code ec;std::filesystem::create_directories("captures",ec);
-   const time_t t=time(nullptr);tm local{};
-#ifdef _WIN32
-   localtime_s(&local,&t);
-#else
-   localtime_r(&t,&local);
-#endif
-   char path[96];strftime(path,sizeof path,"captures/%Y%m%d-%H%M%S-sound.log",&local);
-   ax::start_sound_trace(path,3.0);
-   return;
-  }
- }
- // Graphics shortcuts are plain keys scoped to the game window; repeats never toggle.
- if((event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP) && g_prompt_window &&
-    event.key.windowID==SDL_GetWindowID(g_prompt_window) &&
-    !(event.key.mod&(SDL_KMOD_CTRL|SDL_KMOD_ALT|SDL_KMOD_GUI))){
-  char action=0;
-  switch(event.key.scancode){
-   case SDL_SCANCODE_R: action='R';break; case SDL_SCANCODE_N: action='N';break;
-   case SDL_SCANCODE_8: action='8';break; case SDL_SCANCODE_6: action='6';break; default:break;
-  }
-  const bool activate=event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat;
-  if(action && gfxvk::graphics_hotkey(action,activate)){if(activate)hostui::graphics_changed();return;}
- }
+ if(overlay_event(event))return;
+ if(test_event(event))return;
  #ifdef __ANDROID__
- // phones: the controller is the GamePad. Keys don't reach the game: controllers such as the
+ // phones: the controller is the GamePad. Keys only type text (above): controllers such as the
  // GameSir also show up as a keyboard and would press keyboard-mapped GamePad buttons twice.
  static const bool keyboardPad=getenv("TPHD_ANDROID_KEYBOARD")!=nullptr;
- if(!keyboardPad&&(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP))return;
+ if(!keyboardPad&&(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP)) {
+  static std::set<std::pair<SDL_KeyboardID, SDL_Scancode>> logged;
+  const auto key=std::make_pair(event.key.which,event.key.scancode);
+  if(event.type==SDL_EVENT_KEY_DOWN&&!event.key.repeat&&logged.size()<512&&logged.insert(key).second)
+   LOG("[input] Android key not delivered to game: keyboard=%u scancode=%d (%s) keycode=%u reason=keys-only-type-text TPHD_ANDROID_KEYBOARD=unset",
+       (unsigned)event.key.which,int(event.key.scancode),SDL_GetScancodeName(event.key.scancode),(unsigned)event.key.key);
+  return;
+ }
  #endif
- // a repeat never presses a key: one held down while the overlay had the keyboard stays out of the game until
- // pressed again
+ // a repeat never presses a key: one held down while the overlay or the text prompt had the keyboard (Enter
+ // that confirmed a name) stays out of the game until pressed again
  if(event.type==SDL_EVENT_KEY_DOWN||event.type==SDL_EVENT_KEY_UP){int code=keycode(event.key.scancode);if(code>=0){std::lock_guard lk(g_mu);g_keys[code]=event.type==SDL_EVENT_KEY_DOWN&&(g_keys[code]||!event.key.repeat);}}
 }
 void update(){
+ update_overlay_window(SDL_GetKeyboardFocus());
+ update_front();  // the game window in front (TV or GamePad), before this poll reads the controllers
+ const bool own_focus=window_focus::keyboard_and_mouse(g_front.load(std::memory_order_relaxed));
+ g_gameplay_focus.store(own_focus&&!text_prompt_active(),std::memory_order_relaxed);
+ g_window_focus.store(own_focus,std::memory_order_relaxed);
+ apply_background_hint();  // the Controls option, applied before this poll reads the controllers
+ if(tphd_trace::enabled()) {
+  overlay_trace_sdl::begin(overlay::is_open());
+  for(auto [id,pad]:g_controllers) overlay_trace_sdl::pad(id,pad);
+ }
  mods::update_mouse();
  apply_rumble();
  update_sensors();
+ deck_watch();
+#ifdef __ANDROID__
+ update_device_sensors();
+#endif
+ std::function<void(bool,std::u16string)> cancelled;
+ {std::lock_guard lk(g_mu);if(g_pending&&!g_done){g_done=std::exchange(g_pending,nullptr);g_text=std::move(g_initial);g_max_len=g_pending_max_len;g_mouse_bindings.consume();memset(g_keys,0,sizeof g_keys);if(!g_prompt_window)g_prompt_window=SDL_GetKeyboardFocus();if(g_prompt_window){g_previous_title=SDL_GetWindowTitle(g_prompt_window);if(SDL_StartTextInput(g_prompt_window)){other_windows_text_input(true);show_prompt();LOG("[input] the game asks for text: type it in a game window (shown in the window title), Enter confirms, Escape cancels; TPHD_SWKBD_TEXT=<text> answers automatically");}else{LOG("[input] text input unavailable (%s); set TPHD_SWKBD_TEXT=<text>",SDL_GetError());cancelled=std::exchange(g_done,nullptr);}}else{LOG("[input] text input: no window to type in; set TPHD_SWKBD_TEXT=<text>");cancelled=std::exchange(g_done,nullptr);}}}
+ if(cancelled)cancelled(false,{});
+ // SDL text input in every game window while the overlay's text prompt shows (typed text, input methods;
+ // on Android it brings up the system keyboard); the input method's candidates open over the prompt
+ // (also while a text field of the settings overlay has the keyboard)
+ // Not in the Quest theater: an immersive OpenXR session never shows Android's system keyboard, which
+ // would still take every controller press from the on-screen keyboard (the controllers type there).
+#ifdef __ANDROID__
+ const bool system_keyboard=!quest_theater::active();
+#else
+ const bool system_keyboard=true;
+#endif
+ static bool entry_text=false;
+ if(system_keyboard&&(text_entry::active()||overlay::wants_text())!=entry_text&&!g_done){
+  entry_text=!entry_text;int n=0;
+  if(SDL_Window** ws=SDL_GetWindows(&n)){
+   for(int i=0;i<n;i++){
+    if(!entry_text){SDL_StopTextInput(ws[i]);continue;}
+    int w=1,h=1;SDL_GetWindowSize(ws[i],&w,&h);SDL_Rect area{w/2-160,h/2-60,320,30};
+    SDL_SetTextInputArea(ws[i],&area,0);SDL_StartTextInput(ws[i]);
+   }
+   SDL_free(ws);
+  }
+ }
  post_test_keys();
- float v[input_map::kPadCount]={};using namespace input_map;
- auto put=[&](int p,float x){v[p]=std::max(v[p],x);};
+ test_virtual_pad();
+ using namespace input_map;
+ // v: every device combined (strongest input wins), as the settings overlay reads it; game: the same with
+ // each device's inputs that the overlay or the text prompt had and that are still held left out
+ // (overlay/release_gate.h, issue #153)
+ static uint32_t layout_generation=0;
+ if(layout_generation!=input_map::generation()){note_dominant_labels();layout_generation=input_map::generation();}
+ const input_map::Mapping current=input_map::current();
+ float v[kPadCount]={},game[kPadCount]={};
+ const bool captured_before=overlay::captures();
+ std::vector<std::pair<SDL_JoystickID,overlay::PadValues>> devices;
+ // no game window in front and the background option off: the controllers are idle (window_focus.h)
+ const bool live=controller_values_live();
  for(auto [id,pad]:g_controllers){
   if(!SDL_GamepadConnected(pad))continue;
+  std::array<float,kPadCount> d{};
+  auto put=[&](int p,float x){if(live)d[p]=std::max(d[p],x);};
   auto button=[&](SDL_GamepadButton b,int p){put(p,SDL_GetGamepadButton(pad,b)?1.f:0.f);};
   button(SDL_GAMEPAD_BUTTON_SOUTH,kPadA);button(SDL_GAMEPAD_BUTTON_EAST,kPadB);button(SDL_GAMEPAD_BUTTON_WEST,kPadX);button(SDL_GAMEPAD_BUTTON_NORTH,kPadY);
   button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,kPadLB);button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,kPadRB);
   button(SDL_GAMEPAD_BUTTON_START,kPadMenu);button(SDL_GAMEPAD_BUTTON_BACK,kPadOptions);button(SDL_GAMEPAD_BUTTON_GUIDE,kPadHome);
+  button(SDL_GAMEPAD_BUTTON_MISC1,kPadCapture);
+  button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,kPadRightPaddle1);button(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,kPadLeftPaddle1);
+  button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,kPadRightPaddle2);button(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,kPadLeftPaddle2);
+  button(SDL_GAMEPAD_BUTTON_TOUCHPAD,kPadTouchpad);
+  button(SDL_GAMEPAD_BUTTON_MISC2,kPadMisc2);button(SDL_GAMEPAD_BUTTON_MISC3,kPadMisc3);button(SDL_GAMEPAD_BUTTON_MISC4,kPadMisc4);
+  button(SDL_GAMEPAD_BUTTON_MISC5,kPadMisc5);button(SDL_GAMEPAD_BUTTON_MISC6,kPadMisc6);
   button(SDL_GAMEPAD_BUTTON_LEFT_STICK,kPadL3);button(SDL_GAMEPAD_BUTTON_RIGHT_STICK,kPadR3);
   button(SDL_GAMEPAD_BUTTON_DPAD_UP,kPadDUp);button(SDL_GAMEPAD_BUTTON_DPAD_DOWN,kPadDDown);button(SDL_GAMEPAD_BUTTON_DPAD_LEFT,kPadDLeft);button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT,kPadDRight);
   put(kPadLT,std::max(0.f,SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)/32767.f));put(kPadRT,std::max(0.f,SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)/32767.f));
   auto stick=[&](SDL_GamepadAxis ax,SDL_GamepadAxis ay,int up,int down,int left,int right){float x=SDL_GetGamepadAxis(pad,ax)/32768.f,y=SDL_GetGamepadAxis(pad,ay)/32768.f;put(right,std::max(x,0.f));put(left,std::max(-x,0.f));put(up,std::max(-y,0.f));put(down,std::max(y,0.f));};
   stick(SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,kPadLSUp,kPadLSDown,kPadLSLeft,kPadLSRight);stick(SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY,kPadRSUp,kPadRSDown,kPadRSLeft,kPadRSRight);
+  PadIdentity identity;
+  {std::lock_guard lk(g_pads_mu);if(auto who=g_ident.find(id);who!=g_ident.end())identity=who->second;}
+  auto view=input_map::view_for(current,input_map::profile_index(current,identity.guid,identity.name));
+  if(input_map::gamecube_settings_chord(view,d.data()))d[kPadHome]=1;
+  for(int p=0;p<kPadCount;p++)v[p]=std::max(v[p],d[p]);  // the shortcut below reads them ungated
+  devices.emplace_back(id,d);
  }
- auto state=input_map::controller_state(input_map::current(),v);std::lock_guard lk(g_mu);std::copy(std::begin(v),std::end(v),g_values);g_pad=state;
- if(!overlay::blocks_input()&&!getenv("TPHD_NO_HOST_INPUT"))motion::poll_recalibrate(v,g_keys);
+ // who is who (per-controller bindings, Controller details, the setup offer)
+ std::vector<PadIdentity> idents;
+ {std::lock_guard lk(g_pads_mu);
+  for(auto& [id,d]:devices){auto i=g_ident.find(id);idents.push_back(i!=g_ident.end()?i->second:PadIdentity{});}}
+ // Home / Select open and close the menu here (independent of the frame rate): the press that does is
+ // the overlay's, so the gates count this poll as captured when the menu was open before or is after;
+ // so does a poll whose input a platform shortcut took (overlay/extensions.h)
+ overlay::poll_controller_shortcuts(v);
+ const bool captured=captured_before||overlay::captures()||overlay::shortcut_took_input();
+ std::vector<overlay::PadValues> gated;
+ g_gates.combine(devices,captured,v,game,&gated);  // a reconnected pad (new id) gets a new gate
+ input_map::consume_shortcut_buttons(current,v,game);
+ overlay::hold_select_for_settings(~0ull,game);
+ input::PadState state;
+ if(current.controllers.empty()&&!current.preset.saved&&!current.preset.gamecube){
+  state=input_map::controller_state(current,game);  // one set of bindings for all: as before
+ }else{
+  // each controller through its own bindings (a profile for its GUID / name, else the shared ones)
+  for(size_t i=0;i<gated.size();i++){
+   input_map::consume_shortcut_buttons(current,v,gated[i].data());
+   overlay::hold_select_for_settings(uint64_t(devices[i].first),gated[i].data());
+   auto& gate=g_start_gates[devices[i].first];
+   if(captured)gate={};
+   state=input_map::combine(state,gate.read(input_map::view_for(current,input_map::profile_index(current,idents[i].guid,idents[i].name)),gated[i].data()));
+  }
+ }
+ // the controller in use (the overlay's confirm / back buttons follow its bindings), the setup offer on
+ // a new controller's first press, and the list for Controller details
+ SDL_JoystickID& active=g_active_pad;
+ std::vector<input::ControllerInfo> infos;
+ for(size_t i=0;i<devices.size();i++){
+  const SDL_JoystickID id=devices[i].first;
+  bool pressed=false;
+  for(int p=1;p<kPadCount;p++)pressed|=devices[i].second[p]>0.6f;
+  if(pressed&&!idents[i].is_virtual&&id!=active){
+   active=id;
+   // Automatic prompts follow this pad's labels and GameCube identity (issue #459)
+   input_map::FaceLabel labels[4]={};bool gc=false;
+   {std::lock_guard lk(g_pads_mu);if(auto it=g_controllers.find(id);it!=g_controllers.end()){pad_labels(it->second,labels);gc=pad_gamecube(it->second);}}
+   input_map::set_active_controller(idents[i].guid,idents[i].name,input_map::pad_family_from_labels(labels),gc);
+  }
+  if(pressed){
+   bool offer=false;
+   {std::lock_guard lk(g_pads_mu);offer=g_offer_pending.erase(id)>0;}
+#ifdef __ANDROID__
+   if(offer&&!g_controller_announced.load())offer=false;
+#endif
+   if(offer&&input_map::setup_offer_due(input_map::current(),idents[i].guid,idents[i].name,idents[i].is_virtual))
+    overlay::offer_controller_setup(idents[i].guid,idents[i].name);
+  }
+  input::ControllerInfo c=idents[i].info;
+  c.active=id==active;
+  c.values.assign(devices[i].second.begin(),devices[i].second.end());
+  {std::lock_guard lk(g_pads_mu);
+   if(auto it=g_controllers.find(id);it!=g_controllers.end()){
+    int pct=-1;
+    switch(SDL_GetGamepadPowerInfo(it->second,&pct)){
+    case SDL_POWERSTATE_ON_BATTERY:c.power="on battery";break;
+    case SDL_POWERSTATE_NO_BATTERY:c.power="wired, no battery";break;
+    case SDL_POWERSTATE_CHARGING:c.power="charging";break;
+    case SDL_POWERSTATE_CHARGED:c.power="charged";break;
+    default:c.power="unknown";break;}
+    c.battery=pct;
+    switch(SDL_GetGamepadConnectionState(it->second)){
+    case SDL_JOYSTICK_CONNECTION_WIRED:c.connection="wired";break;
+    case SDL_JOYSTICK_CONNECTION_WIRELESS:c.connection="wireless";break;
+    default:c.connection="unknown";break;}
+   }}
+  infos.push_back(std::move(c));
+ }
+#ifdef __ANDROID__
+ // Automatic gyro: this device's sensors while the player plays by touch (motion.h)
+ motion::set_touch_play(phone_rumble::last_input_touch.load()&&gfx::g_touch_controls&&gfx::touch_buttons_visible());
+#endif
+ // + went down: the view may switch to the GamePad screen while the game is paused
+ // (not while the settings overlay or the text prompt takes the buttons: Start acts there)
+ {static bool plus=false;const bool now=(state.buttons&input::kPlus)!=0;if(now&&!plus&&!overlay::blocks_input())gfx::display_plus_pressed();plus=now;}
+ std::lock_guard lk(g_mu);std::copy(std::begin(v),std::end(v),g_values);g_pad=state;g_infos=std::move(infos);
+ if(!overlay::blocks_input()&&!getenv("TPHD_NO_HOST_INPUT")){motion::poll_recalibrate(game,g_keys);screenshot::poll_controller(game);}
 }
+void prompt_text(const std::u16string& initial,int max_len,std::function<void(bool,std::u16string)> done){std::lock_guard lk(g_mu);g_initial=initial;g_pending_max_len=std::max(0,max_len);if(g_initial.size()>(size_t)g_pending_max_len)g_initial.resize(g_pending_max_len);g_pending=std::move(done);}
 // debug: TPHD_PRESS=1000-1010:8000,1500-1505:0008 holds VPAD buttons (hex) during TV frame ranges
 struct Press { uint64_t from, to; uint32_t bits; };
 static std::vector<Press> scripted() {
@@ -538,8 +1385,9 @@ static std::vector<Stick> scripted_stick(const char* var = "TPHD_STICK") {
 //   TPHD_TEST_STICK=2-5:0:1,...   left stick (x, y) from 2 s to 5 s
 //   TPHD_TEST_RSTICK=2-5:1:0,...  right stick
 //   TPHD_TEST_PRESS=3-3.1:8000    buttons (hex)
-//   TPHD_TEST_MODE=2@0.5          60 fps mode at 0.5 s (0 off, 1 interpolation)
+//   TPHD_TEST_MODE=1@0.5          60 fps mode at 0.5 s (0 off, 1 interpolation; 2, the retired True 60, = 1 at 60 fps)
 //   TPHD_TEST_END=12              writes the file "test_done" at 12 s (the test script stops the game)
+//   TPHD_TEST_PRO=2.5             the keyboard/controller act as a Pro Controller from 2.5 s (as the player's choice)
 namespace {
 struct TimedStick { double from, to; float x, y; };
 struct TimedPress { double from, to; uint32_t bits; };
@@ -548,7 +1396,7 @@ struct Scenario {
     std::vector<TimedStick> sticks, rsticks;
     std::vector<TimedPress> presses;
     int mode = -1;
-    double mode_at = 0, end = 0;
+    double mode_at = 0, end = 0, pro_at = -1;
     Scenario() {
         if (const char* e = getenv("TPHD_TEST_ORIGIN")) origin = strtoull(e, nullptr, 10);
         auto timed_sticks = [](const char* e, std::vector<TimedStick>& out) {
@@ -573,44 +1421,150 @@ struct Scenario {
         }
         if (const char* e = getenv("TPHD_TEST_MODE")) sscanf(e, "%d@%lf", &mode, &mode_at);
         if (const char* e = getenv("TPHD_TEST_END")) end = atof(e);
+        if (const char* e = getenv("TPHD_TEST_PRO")) pro_at = atof(e);
     }
 };
 }  // namespace
 }  // namespace input
-namespace interp { void set_mode(int m); uint64_t logic_steps(); }
+namespace interp { void set_mode(int m); uint64_t logic_steps(); double input_step_offset(); }
+namespace t60 { void test_scenario_time(double t); }
+namespace ss { void test_origin_reseed(); uint64_t test_scenario_paused(uint64_t now); }
 namespace input {
 static void apply_scenario(PadState& s) {
-    static const Scenario sc;
-    if (!sc.origin || render::frame_count() < sc.origin) return;
+    static Scenario sc;
+    // TPHD_TEST_ORIGIN_LOAD=n: the scenario starts n logic steps after the last save-state load (a
+    // load completes asynchronously, so a fixed frame can fall a step apart between two runs)
+    static const char* ol = getenv("TPHD_TEST_ORIGIN_LOAD");
+    uint64_t ol_step = 0;
+    // (the clock is the number of Link's executes since the load, game_hooks::link_steps: the
+    // pass at which a load lands differs between runs, and the steps after it are the game's)
+    if (ol) {
+        if (!game_hooks::state_loaded()) return;
+        static uint64_t found = 0;
+        if (!found) {
+            int64_t past = (int64_t)game_hooks::link_steps() - (int64_t)strtoull(ol, nullptr, 10);
+            if (past < 0) return;
+            found = interp::logic_steps() - (uint64_t)past;  // the logic step at which the count reached it
+        }
+        ol_step = found;
+        sc.origin = 1;
+    }
+    if (!sc.origin || (!ol && fixed_seed::script_frame(render::frame_count()) < sc.origin)) return;
     // scenario time = game time: full logic steps / 30 (frame-time hitches don't shift the input)
-    static const uint64_t s0 = [] {
+    static const uint64_t s0 = [ol_step] {
+        present_observer::scenario_origin(render::frame_count(), ol_step ? ol_step : interp::logic_steps());
+        if (ol_step) {
+            LOG("[test] origin at logic step %llu (load + TPHD_TEST_ORIGIN_LOAD), logic step %llu", (unsigned long long)ol_step,
+                (unsigned long long)ol_step);
+            ss::test_origin_reseed();  // (TPHD_TEST_ORIGIN_RESEED)
+            return ol_step;
+        }
         LOG("[test] origin at guest time %.4f s, logic step %llu", (double)timebase::now() / timebase::kTicksPerSec,
             (unsigned long long)interp::logic_steps());
         return interp::logic_steps();
     }();
-    double t = (double)(interp::logic_steps() - s0) / 30.0;
+    // (true 60: the frame's input read on its first step, an in-between pass, sees the same scripted time as the 30 Hz
+    // game's read of that frame on its logic pass: the step clock, not record_step, which runs one frame ahead there)
+    // (minus a test warp's loading frames, TPHD_TEST_LOAD_SEED_HOLD only: savestate.cpp test_scenario_paused)
+    double t = (double)(interp::logic_steps() - s0 - ss::test_scenario_paused(interp::logic_steps())) / 30.0;
+#if TPHD_DECOMP
+    t60::test_scenario_time(t);  // (TPHD_T60_TEST_CONVERT_FROM)
+#endif
     static std::atomic<bool> mode_set{false}, ended{false};
     static std::atomic<int> dbg{0};
     if (getenv("TPHD_TEST_DEBUG") && dbg++ % 30 == 0) LOG("[test] t=%.3f frame %llu", t, (unsigned long long)render::frame_count());
+    static std::atomic<bool> pro_set{false};
+    if (sc.pro_at >= 0 && t >= sc.pro_at && !pro_set.exchange(true)) {
+        LOG("[test] t=%.3f s: Pro Controller (frame %llu)", t, (unsigned long long)render::frame_count());
+        set_pro_controller(true);
+    }
     if (sc.mode >= 0 && t >= sc.mode_at && !mode_set.exchange(true)) {
         LOG("[test] t=%.3f s: 60 fps mode %d", t, sc.mode);
         interp::set_mode(sc.mode);
     }
     if (sc.end > 0 && t >= sc.end && !ended.exchange(true)) {
         LOG("[test] t=%.3f s: end", t);
+        #ifdef TPHD_HAS_VULKAN
+        gfxvk::stutter::trace().flush();
+        if (render::active() == render::Api::Vulkan) {
+            gx2::checkpoint_vulkan_caches();
+            gx2::checkpoint_present_observer();
+        }
+#endif
+        process_peak_rss::write_endpoint(render::frame_count());
+        // The headless harness stops the process as soon as it sees test_done.
+        // Publish complete trace records before that marker, rather than losing
+        // buffered Link/camera records or leaving a partial final line.
+        fflush(nullptr);
         if (FILE* f = fopen("test_done", "w")) fclose(f);
     }
+    // Opt-in raw controller fixture: exercise bindings and the dead zone before guest delivery.
+    static const bool controller_stick = getenv("TPHD_TEST_CONTROLLER_STICK") != nullptr;
     for (auto& p : sc.sticks)
-        if (t >= p.from && t < p.to) { s.lx = p.x; s.ly = p.y; }
+        if (t >= p.from && t < p.to) {
+            s.lx = p.x; s.ly = p.y;
+            if (controller_stick) {
+                float values[input_map::kPadCount]{};
+                values[p.x < 0 ? input_map::kPadLSLeft : input_map::kPadLSRight] = std::fabs(p.x);
+                values[p.y < 0 ? input_map::kPadLSDown : input_map::kPadLSUp] = std::fabs(p.y);
+                auto mapped = input_map::controller_state(input_map::current(), values);
+                s.lx = mapped.lx; s.ly = mapped.ly;
+            }
+        }
     for (auto& p : sc.rsticks)
         if (t >= p.from && t < p.to) { s.rx = p.x; s.ry = p.y; }
-    for (auto& p : sc.presses)
-        if (t >= p.from && t < p.to) s.buttons |= p.bits;
+    // test aid TPHD_T60_TEST_INPUT_STEP=d (true 60 fps input; d in 30 Hz frames, 0 < d < 1):
+    // the scripted presses at step resolution. Each press window starts and ends d frames before the frame boundary at
+    // which it lands at 30 Hz, and a read sees the time of its own step (the frame's time + k / N for step k of N). At
+    // N = 1 every read is on a frame boundary, so the presses land exactly as without the aid; at N > 1 a press reaches
+    // the step it falls in (d = 0.5 at N 2: the step before the boundary).
+    static const double step_early = [] {
+        const char* e = getenv("TPHD_T60_TEST_INPUT_STEP");
+        double d = e ? atof(e) : 0.0;
+        if (d > 0.0 && d < 1.0) {
+            LOG("[test] TPHD_T60_TEST_INPUT_STEP: presses %.3f frame(s) early at step resolution", d);
+            return d / 30.0;
+        }
+        return 0.0;
+    }();
+    if (step_early > 0) {
+        auto grid = [](double x) { return std::ceil(x * 30.0 - 1e-6) / 30.0; };  // (the frame boundary it lands on)
+        const double ts = t + interp::input_step_offset() / 30.0 + 1e-9;
+        for (auto& p : sc.presses)
+            if (ts >= grid(p.from) - step_early && ts < grid(p.to) - step_early) s.buttons |= p.bits;
+    } else {
+        for (auto& p : sc.presses)
+            if (t >= p.from && t < p.to) s.buttons |= p.bits;
+    }
+    // debug: TPHD_TEST_INPUT_LOG=<file> writes every change of the input the game reads, at scenario
+    // time, as "t buttons lx ly rx ry": played live, it becomes a TPHD_TEST_* scenario that repeats it
+    static FILE* input_log = [] {
+        const char* path = getenv("TPHD_TEST_INPUT_LOG");
+        return path ? fopen(path, "w") : nullptr;
+    }();
+    if (input_log) {
+        static uint32_t last_buttons = 0;
+        static float last[4] = {};
+        const float now[4] = {s.lx, s.ly, s.rx, s.ry};
+        if (s.buttons != last_buttons || memcmp(now, last, sizeof now) != 0) {
+            fprintf(input_log, "%.4f %x %.9g %.9g %.9g %.9g\n", t, s.buttons, s.lx, s.ly, s.rx, s.ry);  // exact floats
+            fflush(input_log);
+            last_buttons = s.buttons;
+            memcpy(last, now, sizeof now);
+        }
+    }
 }
 
 static std::atomic<bool> g_pro{getenv("TPHD_PRO_CONTROLLER") != nullptr};
 bool pro_controller() { return g_pro.load(std::memory_order_relaxed); }
-void set_pro_controller(bool on) { g_pro = on; LOG("[input] keyboard/controller act as %s", on ? "Pro Controller" : "GamePad"); }
+static std::atomic<void (*)(bool)> g_controller_listener{nullptr};
+void set_controller_listener(void (*fn)(bool pro)) { g_controller_listener = fn; }
+void set_pro_controller(bool on) {
+    const bool was = g_pro.exchange(on);
+    LOG("[input] keyboard/controller act as %s", on ? "Pro Controller" : "GamePad");
+    if (was != on)
+        if (auto fn = g_controller_listener.load()) fn(on);
+}
 
 PadState read() {
     static const std::vector<Press> script = scripted();
@@ -620,20 +1574,21 @@ PadState read() {
     std::lock_guard<std::mutex> lk(g_mu);
     // debug: TPHD_NO_HOST_INPUT=1 ignores keyboard and host controllers (scripted test runs)
     static const bool no_host = getenv("TPHD_NO_HOST_INPUT") != nullptr;
+    const uint64_t frame = fixed_seed::script_frame(render::frame_count());  // (TV frame unless TPHD_TEST_FIXED_SEED)
     if (!keys.empty()) {
         memset(g_script_keys, 0, sizeof g_script_keys);
         for (auto& p : keys)
-            if (render::frame_count() >= p.from && render::frame_count() <= p.to)
-                for (int c : p.codes) g_script_keys[c] = true;
+            if (frame >= p.from && frame <= p.to)
+                for (int c : p.codes) if (c < 256) g_script_keys[c] = true;
     }
     PadState k = keyboard_state(!no_host), s = g_pad;
     if (no_host) s = PadState{};
     for (auto& p : script)
-        if (render::frame_count() >= p.from && render::frame_count() <= p.to) s.buttons |= p.bits;
+        if (frame >= p.from && frame <= p.to) s.buttons |= p.bits;
     for (auto& p : sticks)
-        if (render::frame_count() >= p.from && render::frame_count() <= p.to) { s.lx = p.x; s.ly = p.y; }
+        if (frame >= p.from && frame <= p.to) { s.lx = p.x; s.ly = p.y; }
     for (auto& p : rsticks)
-        if (render::frame_count() >= p.from && render::frame_count() <= p.to) { s.rx = p.x; s.ry = p.y; }
+        if (frame >= p.from && frame <= p.to) { s.rx = p.x; s.ry = p.y; }
     apply_scenario(s);
     s.buttons |= k.buttons;
     if (k.lx || k.ly) { s.lx = k.lx; s.ly = k.ly; }
@@ -641,6 +1596,9 @@ PadState read() {
     s.touch = g_touch;
     s.tx = g_tx;
     s.ty = g_ty;
+    s.virt |= g_touch_virt.load(std::memory_order_relaxed);  // the on-screen Jump / Moon jump buttons
+    s.virt |= k.virt;
+    input_map::apply_slow_walk(s, input_map::slow_walk_share());  // issue #626: held, the stick walks slowly
     // debug: TPHD_LOG_BUTTONS=1 logs every change of the merged button bits
     static const bool log_buttons = getenv("TPHD_LOG_BUTTONS") != nullptr;
     static uint32_t last_buttons = 0;
@@ -648,7 +1606,7 @@ PadState read() {
         LOG("[input] frame %llu buttons %04X", (unsigned long long)render::frame_count(), s.buttons);
         last_buttons = s.buttons;
     }
-    if (overlay::blocks_input()) s = PadState{};  // the settings overlay has the input
+    if (overlay::blocks_input()) s = PadState{};
     return s;
 }
 

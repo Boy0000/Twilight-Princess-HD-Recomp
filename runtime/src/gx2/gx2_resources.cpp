@@ -2,11 +2,18 @@
 // uniforms and vertex attribute buffers.
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "gx2.h"
+#include "fetch_attributes.h"
 #include "gx2_cmd.h"
 #include "gx2_regs.h"
 #include "gx2_surface_calc.h"
 #include "gx2_texture_regs.h"
 #include "runtime.h"
+#include "../aspect.h"
+#include "native_coverage.h"
+#ifdef TPHD_DECOMP_FAST
+#include "../cheapib/cheapib.h"  // the in-between verify's declared block sizes (TPHD_CHEAPIB_VERIFY)
+#include "../drawoff/drawoff.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -110,8 +117,13 @@ uint32 color_buffer_address(const GX2::GX2ColorBuffer* cb) {
 }  // namespace gx2
 
 HLE(gx2, GX2SetColorBuffer) {
+    NATIVE_COVERAGE(kTarget, c->lr, 1, 0);
     auto* cb = gp<GX2::GX2ColorBuffer>(arg(c, 0));
     uint32 target = arg(c, 1) & 7;
+#ifdef TPHD_DECOMP_FAST
+    // drawoff (drawoff/drawoff.h): the CPU may read a linear-aligned target back after a DrawDone
+    if ((uint32)cb->surface.tileMode.value() == 1) drawoff::linear_target();  // (TM_LINEAR_ALIGNED)
+#endif
     set_reg(mmCB_COLOR0_BASE + target, gx2::color_buffer_address(cb));  // full address; our renderer's convention
     set_reg(mmCB_COLOR0_SIZE + target, cb->reg_size);
     set_reg(mmCB_COLOR0_VIEW + target, cb->reg_view);
@@ -129,6 +141,7 @@ HLE(gx2, GX2SetColorBuffer) {
 }
 
 HLE(gx2, GX2SetDepthBuffer) {
+    NATIVE_COVERAGE(kTarget, c->lr, 1, 1);
     auto* db = gp<GX2::GX2DepthBuffer>(arg(c, 0));
     uint32 info = ((uint32)db->surface.tileMode.value() & 0xF) << 15;
     switch (db->surface.format.value()) {
@@ -204,37 +217,43 @@ HLE(gx2, GX2SetGeometrySamplerBorderColor) { set_border(REGADDR::TD_GS_SAMPLER0_
 
 // ---------------------------------------------------------------- shaders
 HLE(gx2, GX2SetVertexShader) {
-    static thread_local uint32 tmp[gx2::kNumRegs];  // only touched regs are forwarded; per thread (display lists are recorded on several cores)
+    gx2::ShaderBindRegs tmp;  // only the registers the bind writes are forwarded
     uint32 vs = arg(c, 0);
+#ifdef TPHD_DECOMP_FAST
+    cheapib::note_shader(vs, false);
+#endif
     uint32 n = std::min<uint32>(ld32(vs + 0x0C), 10), nsem = std::min<uint32>(ld32(vs + 0x40), 32);
     gx2::bind_vertex_shader_regs(tmp, vs);
     bool gs_mode = ld32(vs + 0xD8) == 2;
     if (gs_mode) {
-        set_regs(mmSQ_PGM_START_ES, &tmp[mmSQ_PGM_START_ES], 2);
+        set_regs(mmSQ_PGM_START_ES, tmp.at(mmSQ_PGM_START_ES), 2);
         set_reg(mmSQ_PGM_RESOURCES_ES, tmp[mmSQ_PGM_RESOURCES_ES]);
     } else {
-        set_regs(mmSQ_PGM_START_VS, &tmp[mmSQ_PGM_START_VS], 2);
+        set_regs(mmSQ_PGM_START_VS, tmp.at(mmSQ_PGM_START_VS), 2);
         set_reg(mmSQ_PGM_RESOURCES_VS, tmp[mmSQ_PGM_RESOURCES_VS]);
         set_reg(mmVGT_PRIMITIVEID_EN, tmp[mmVGT_PRIMITIVEID_EN]);
         set_reg(mmSPI_VS_OUT_CONFIG, tmp[mmSPI_VS_OUT_CONFIG]);
         set_reg(mmPA_CL_VS_OUT_CNTL, tmp[mmPA_CL_VS_OUT_CNTL]);
-        if (n) set_regs(mmSPI_VS_OUT_ID_0, &tmp[mmSPI_VS_OUT_ID_0], n);
+        if (n) set_regs(mmSPI_VS_OUT_ID_0, tmp.at(mmSPI_VS_OUT_ID_0), n);
     }
     if (nsem) {  // all 32: the clear leaves the ones past the shader's own unused (bind_vertex_shader_regs)
         set_reg(mmSQ_VTX_SEMANTIC_CLEAR, 0xFFFFFFFF);
-        set_regs(mmSQ_VTX_SEMANTIC_0, &tmp[mmSQ_VTX_SEMANTIC_0], 32);
+        set_regs(mmSQ_VTX_SEMANTIC_0, tmp.at(mmSQ_VTX_SEMANTIC_0), 32);
     }
 }
 
 HLE(gx2, GX2SetPixelShader) {
-    static thread_local uint32 tmp[gx2::kNumRegs];
+    gx2::ShaderBindRegs tmp;
     uint32 ps = arg(c, 0);
+#ifdef TPHD_DECOMP_FAST
+    cheapib::note_shader(ps, true);
+#endif
     uint32 n = std::min<uint32>(ld32(ps + 4 * 4), 0x20);
     gx2::bind_pixel_shader_regs(tmp, ps);
-    set_regs(mmSQ_PGM_START_PS, &tmp[mmSQ_PGM_START_PS], 2);
+    set_regs(mmSQ_PGM_START_PS, tmp.at(mmSQ_PGM_START_PS), 2);
     set_reg(mmSQ_PGM_RESOURCES_PS, tmp[mmSQ_PGM_RESOURCES_PS]);
-    set_regs(mmSPI_PS_IN_CONTROL_0, &tmp[mmSPI_PS_IN_CONTROL_0], 2);
-    if (n) set_regs(mmSPI_PS_INPUT_CNTL_0, &tmp[mmSPI_PS_INPUT_CNTL_0], n);
+    set_regs(mmSPI_PS_IN_CONTROL_0, tmp.at(mmSPI_PS_IN_CONTROL_0), 2);
+    if (n) set_regs(mmSPI_PS_INPUT_CNTL_0, tmp.at(mmSPI_PS_INPUT_CNTL_0), n);
     set_reg(mmCB_SHADER_MASK, tmp[mmCB_SHADER_MASK]);
     set_reg(mmCB_SHADER_CONTROL, tmp[mmCB_SHADER_CONTROL]);
     set_reg(mmDB_SHADER_CONTROL, tmp[mmDB_SHADER_CONTROL]);
@@ -256,63 +275,17 @@ HLE(gx2, GX2SetGeometryShaderOutputRingBuffer) {}
 namespace gx2 {
 constexpr uint32 kFetchMagic = 0x57574653;  // "WWFS"
 
-static LatteConst::VertexFetchEndianMode default_endian(uint32 fmt) {
-    switch (fmt) {
-    case 0: case 1: case 4: case 10: return LatteConst::VertexFetchEndianMode::SWAP_NONE;
-    case 2: case 3: case 7: case 8: case 14: case 15: return LatteConst::VertexFetchEndianMode::SWAP_U16;
-    default: return LatteConst::VertexFetchEndianMode::SWAP_U32;
-    }
+LatteFetchShader* decode_fetch_attributes(uint32 program, uint32 size, uint64_t* sourceHash) {
+    if (size < 32 || size > 32 + 64 * 52 || uint64_t(program) + size > 0x100000000ull) return nullptr;
+    return decode_fetch_attributes_bytes({mem::ptr(program),size},sourceHash);
 }
-static const uint32 kRawToFetchFormat[] = {1, 2, 5, 6, 7, 0xD, 0xE, 0xF, 0x10, 0x16, 0x1A, 0x19, 0x1D, 0x1E, 0x1F, 0x20, 0x2F, 0x30, 0x22, 0x23};
-
 LatteFetchShader* build_fetch_shader(uint32 program) {
-    if (ld32(program) != kFetchMagic) return nullptr;
-    uint32 n = ld32(program + 4);
-    auto* fs = new LatteFetchShader();
-    auto* attrs = new LatteParsedFetchShaderAttribute[n];
-    std::vector<std::vector<LatteParsedFetchShaderAttribute*>> groups(16);
-    for (uint32 i = 0; i < n; i++) {
-        uint32 e = program + 16 + i * 16;
-        uint32 w0 = ld32(e), offset = ld32(e + 4), w2 = ld32(e + 8), destSel = ld32(e + 12);
-        uint32 location = w0 & 0xFF, buffer = (w0 >> 8) & 0xFF, indexType = (w0 >> 16) & 0xFF, endian = w0 >> 24;
-        uint32 fmt = w2 & 0xFFFF, divisor = w2 >> 16;
-        LatteParsedFetchShaderAttribute& a = attrs[i];
-        a = {};
-        a.attributeBufferIndex = (uint8)buffer;
-        a.semanticId = (uint8)location;
-        a.format = (E_HWFMT)(kRawToFetchFormat[std::min<uint32>(fmt & 0x3F, 19)] & 0x3F);
-        a.nfa = (fmt & 0x800) ? 2 : (fmt & 0x100) ? 1 : 0;
-        a.isSigned = (fmt & 0x200) ? 1 : 0;
-        a.endianSwap = endian == 3 /* SWAP_DEFAULT */ ? default_endian(fmt & 0x3F) : (LatteConst::VertexFetchEndianMode)endian;
-        a.fetchType = indexType ? LatteConst::VertexFetchType2::INSTANCE_DATA : LatteConst::VertexFetchType2::VERTEX_DATA;
-        a.aluDivisor = indexType ? (sint32)std::max<uint32>(divisor, 1) : 0;
-        a.offset = offset;
-        for (int k = 0; k < 4; k++) a.ds[k] = (destSel >> (24 - 8 * k)) & 7;
-        if (buffer < 16) groups[buffer].push_back(&a);
-    }
-    // attributes are grouped per buffer, contiguous in the attrs array order
-    auto* sorted = new LatteParsedFetchShaderAttribute[n];
-    uint32 k = 0;
-    for (uint32 b = 0; b < 16; b++) {
-        if (groups[b].empty()) continue;
-        LatteParsedFetchShaderBufferGroup g{};
-        g.attributeBufferIndex = (uint8)b;
-        g.attribCount = (sint8)groups[b].size();
-        g.attrib = &sorted[k];
-        g.minOffset = 0xFFFFFFFF;
-        for (auto* a : groups[b]) {
-            sorted[k++] = *a;
-            g.minOffset = std::min(g.minOffset, a->offset);
-            if (a->fetchType == LatteConst::VertexFetchType2::VERTEX_DATA) g.hasVtxIndexAccess = true;
-            else g.hasInstanceIndexAccess = true;
-        }
-        fs->bufferGroups.push_back(g);
-        fs->attributeBufferMask |= 1u << b;
-    }
-    delete[] attrs;
-    fs->key = program;
-    return fs;
+    if(uint64_t(program)+16>0x100000000ull || ld32(program)!=kFetchMagic) return nullptr;
+    const uint32 count=ld32(program+4);
+    if(count>64 || uint64_t(program)+16+uint64_t(count)*16>0x100000000ull) return nullptr;
+    return build_fetch_shader_bytes({mem::ptr(program),16+size_t(count)*16},program);
 }
+
 }  // namespace gx2
 
 HLE(gx2, GX2InitFetchShaderEx) {
@@ -344,6 +317,7 @@ HLE(gx2, GX2SetFetchShader) {
 
 // ---------------------------------------------------------------- uniforms and attribute buffers
 static void uniform_block(uint32 blockStart, uint32 index, uint32 addr, uint32 size) {
+    gx2::note_uniform_block(addr, size);
     uint32 w[7] = {addr, size - 1, 0, 1, 0, 0, 0xC0000000};
     set_regs(blockStart + index * 7, w, 7);
 }
@@ -355,7 +329,7 @@ static void uniform_regs(uint32 stageBase, uint32 offset, uint32 count, uint32 v
     if (offset & 0x8000) return;
     count &= ~3u;
     if (offset + count > 0x400) count = 0x400 - std::min<uint32>(offset, 0x400);
-    static thread_local uint32 tmp[0x400];  // per thread: several cores record display lists at once
+    uint32 tmp[0x400];  // on the stack: several cores record display lists at once
     for (uint32 i = 0; i < count; i++) tmp[i] = ld32(values + 4 * i);
     set_regs(mmSQ_ALU_CONSTANT0_0 + stageBase + offset, tmp, count);
 }
@@ -364,7 +338,15 @@ HLE(gx2, GX2SetPixelUniformReg) { uniform_regs(0, arg(c, 0), arg(c, 1), arg(c, 2
 
 HLE(gx2, GX2SetAttribBuffer) {
     // (index, size, stride, data)
+#ifdef TPHD_DECOMP_FAST
+    // drawoff (drawoff/drawoff.h): the census notes the caller; with c1 a listed caller's buffer is read from a copy
+    // c2: a buffer bound while a list is recorded is noted for the list's call; one bound outside lists is copied now
+    const uint32 data = (drawoff::copies_on() || drawoff::g_census || drawoff::c2()) ? drawoff::attrib_source(c->lr, arg(c, 3), arg(c, 1)) : arg(c, 3);
+    if (drawoff::c2_notes() && !gx2::recording_display_list()) gx2::drawoff_vertex_overlay(drawoff::vertex_snapshot_now(arg(c, 3), arg(c, 1)));
+    uint32 w[7] = {data, arg(c, 1) - 1, (arg(c, 2) & 0xFFFF) << 11, 0, 0, 0, 0xC0000000};
+#else
     uint32 w[7] = {arg(c, 3), arg(c, 1) - 1, (arg(c, 2) & 0xFFFF) << 11, 0, 0, 0, 0xC0000000};
+#endif
     set_regs(mmSQ_VTX_ATTRIBUTE_BLOCK_START + arg(c, 0) * 7, w, 7);
 }
 

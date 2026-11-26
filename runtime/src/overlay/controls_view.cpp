@@ -2,6 +2,7 @@
 // Controls window (gfx/controls_ui.mm: controller_def, pro_body, the callout columns), ported to
 // plain C++ and Dear ImGui's draw list; the colours are the overlay's.
 #include "controls_view.h"
+#include "binding_widget.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,6 +82,7 @@ struct Group {
     std::vector<std::string> labels;
     ImVec2 anchor;
     bool right = false;
+    bool leader = true;            // a line to the anchor (app actions have no part on the controller)
     ImVec2 a, b;                   // box
     std::vector<float> rows;       // row top y, one per action
 };
@@ -132,7 +134,7 @@ void pro_body(std::vector<ImVec2>& out, const std::function<ImVec2(float, float)
     out.pop_back();  // closed
 }
 
-Geo layout(bool pro, ImVec2 org, float w, float h) {
+Geo layout(bool pro, FaceLayout fl, ImVec2 org, float w, float h) {
     Geo g;
     g.org = org;
     // the callouts need about 1060 x 520 points; smaller views shrink them, larger ones grow a little
@@ -173,10 +175,20 @@ Geo layout(bool pro, ImVec2 org, float w, float h) {
         p.text = text;
         g.parts.push_back(p);
     };
-    button(kX, {d.face.x, d.face.y - d.faceSpread}, d.faceR, "X");
-    button(kA, {d.face.x + d.faceSpread, d.face.y}, d.faceR, "A");
-    button(kB, {d.face.x, d.face.y + d.faceSpread}, d.faceR, "B");
-    button(kY, {d.face.x - d.faceSpread, d.face.y}, d.faceR, "Y");
+    // face buttons: Wii U positions (X top, A right, B bottom, Y left). With the by-label (Xbox)
+    // preset the letters follow the host pad instead (Y top, B right, A bottom, X left), so each
+    // letter sits where that host button is (issue #78).
+    if (fl == FaceLayout::kLabels) {
+        button(kY, {d.face.x, d.face.y - d.faceSpread}, d.faceR, "Y");
+        button(kB, {d.face.x + d.faceSpread, d.face.y}, d.faceR, "B");
+        button(kA, {d.face.x, d.face.y + d.faceSpread}, d.faceR, "A");
+        button(kX, {d.face.x - d.faceSpread, d.face.y}, d.faceR, "X");
+    } else {
+        button(kX, {d.face.x, d.face.y - d.faceSpread}, d.faceR, "X");
+        button(kA, {d.face.x + d.faceSpread, d.face.y}, d.faceR, "A");
+        button(kB, {d.face.x, d.face.y + d.faceSpread}, d.faceR, "B");
+        button(kY, {d.face.x - d.faceSpread, d.face.y}, d.faceR, "Y");
+    }
     button(kPlus, d.plus, d.smallR, "+");
     button(kMinus, d.minus, d.smallR, "\xE2\x88\x92");  // −
     button(kHome, d.home, d.smallR, "\xE2\x8C\x82");    // ⌂
@@ -349,7 +361,7 @@ std::string binding_summary(const Mapping& m, int a) {
 void draw_controls(ControlsView& v, float w, float h) {
     const Palette P;
     const ImVec2 org = ImGui::GetCursorScreenPos();
-    const Geo g = layout(v.pro, org, w, h);
+    const Geo g = layout(v.pro, face_layout(v.m), org, w, h);
     const float k = g.k, s = g.s;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const Mapping& m = v.m;
@@ -404,13 +416,9 @@ void draw_controls(ControlsView& v, float w, float h) {
                                                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_EnableNav);
                     ch.focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
                     ch.hovered = ImGui::IsItemHovered() || ch.focused;
-                    if (pressed && v.cap_action < 0) {
-                        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) v.clear_action = ch.action, v.clear_col = c;
-                        else v.start_action = ch.action, v.start_col = c;
-                    }
-                    if (ImGui::IsItemFocused() && v.cap_action < 0 &&
-                        (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false) ||
-                         ImGui::IsKeyPressed(ImGuiKey_GamepadFaceLeft, false)))
+                    if (pressed && v.cap_action < 0 && !ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+                        v.start_action = ch.action, v.start_col = c;
+                    if (binding_clear_requested(v.cap_action >= 0, pressed && ImGui::IsMouseReleased(ImGuiMouseButton_Right)))
                         v.clear_action = ch.action, v.clear_col = c;
                     if (ch.hovered) v.hover_action = ch.action, v.hover_col = c;
                     ImGui::PopID();
@@ -489,6 +497,7 @@ void draw_controls(ControlsView& v, float w, float h) {
 
     // ---- leader lines (under the buttons)
     for (auto& gr : g.groups) {
+        if (!gr.leader) continue;
         bool h1 = false, warn = false;
         for (int a : gr.acts) {
             h1 |= hot(a);
@@ -510,7 +519,30 @@ void draw_controls(ControlsView& v, float w, float h) {
             dl->AddCircleFilled(p.c, p.R, lit(p.action) ? P.fill : P.button);
             dl->AddCircle(p.c, p.R, ring(p.action, &wd), 0, wd);
             bool small = p.action == kHome || p.action == kPlus || p.action == kMinus;
-            text_centered(dl, p.text, p.c, small ? std::max(10.0f, 0.021f * s) : bf, lit(p.action) ? P.white : P.buttonText);
+            const auto look = prompt_style(m, pad_family());
+            const bool styled = p.action >= kA && p.action <= kY && face_layout(m) != FaceLayout::kLabels
+                                && look.face != FaceStyle::kOriginal;
+            const int host = styled ? look.buttons[p.action - kA] : 0;
+            ImU32 ink = lit(p.action) ? P.white : P.buttonText;
+            if (styled && look.colours) {
+                constexpr uint32_t xbox[] = {0x58BE36, 0xE34B49, 0x3B91E5, 0xEBC52E};
+                constexpr uint32_t ps[] = {0x3C7DD9, 0xD9413C, 0xD05FB0, 0x2AA67D};
+                const uint32_t rgb = look.face == FaceStyle::kXbox ? xbox[host] : look.face == FaceStyle::kGameCube ? (host == 0 ? 0x58BE36FF : host == 1 ? 0xE34B49FF : 0xA9ADB1FF) : ps[host];
+                ink = col(((rgb >> 16) & 255)/255.0f, ((rgb >> 8) & 255)/255.0f, (rgb & 255)/255.0f);
+            }
+            if (styled && look.face == FaceStyle::kPlayStation) {
+                const float r = p.R * 0.5f, x = p.c.x, y = p.c.y;
+                if (host == 0) {
+                    dl->AddLine({x-r,y-r}, {x+r,y+r}, ink, 1.5f);
+                    dl->AddLine({x+r,y-r}, {x-r,y+r}, ink, 1.5f);
+                } else if (host == 1) dl->AddCircle(p.c, r, ink, 24, 1.5f);
+                else if (host == 2) dl->AddRect({x-r,y-r}, {x+r,y+r}, ink, 0, 1.5f);
+                else dl->AddTriangle({x,y-r}, {x+r,y+r}, {x-r,y+r}, ink, 1.5f);
+            } else {
+                constexpr const char* letters[] = {"A", "B", "X", "Y"};
+                text_centered(dl, styled ? letters[host] : p.text, p.c,
+                              small ? std::max(10.0f, 0.021f * s) : bf, ink);
+            }
         } else if (p.kind == kPartStick) {
             dl->AddCircleFilled(p.c, p.R, P.well);
             bool dirHot = false, conflict = false;
@@ -598,7 +630,7 @@ void draw_controls(ControlsView& v, float w, float h) {
         const int code = isPad ? m.pad[a] : m.keys[a][c];
         const bool bound = isPad ? code != kPadNone : code != kNoKey;
         const bool capturing = v.cap_action == a && (v.cap_col == kColAny ? c != kColKey1 : v.cap_col == c);
-        const bool held = bound && (isPad ? v.pad && v.pad[code] > 0.5f : v.keys && v.keys[code]);
+        const bool held = bound && (isPad ? v.pad && v.pad[code] > 0.5f : code < 256 && v.keys && v.keys[code]);
         const bool conflict = bound && !(isPad ? pad_users(m, code, a) : key_users(m, code, a)).empty();
         const bool hovered = ch.hovered;
         const bool twin = bound && !hovered && hoverCode >= 0 && hoverPad == isPad && hoverCode == code;

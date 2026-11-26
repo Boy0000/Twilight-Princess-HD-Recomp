@@ -1,3 +1,4 @@
+#include "../exception_report.h"
 #include "mod_archive.h"
 #include <fstream>
 #include <algorithm>
@@ -7,14 +8,14 @@
 #include <zlib.h>
 namespace mods::archive {
 namespace fs=std::filesystem;
-constexpr uint64_t kFileLimit=128ull*1024*1024,kTotalLimit=512ull*1024*1024;
+constexpr uint64_t kFileLimit=128ull*1024*1024,kTotalLimit=kArchiveLimit;
 bool relative_path(const std::string& name) {
     if(name.empty()||name.size()>512||name.find('\\')!=std::string::npos||name.find(':')!=std::string::npos||name.find('\0')!=std::string::npos)return false;
     fs::path p(name);if(p.is_absolute())return false;
     for(const auto& part:p)if(part==".."||part=="."||part.empty())return false;
     return true;
 }
-static void require(bool ok,const char* error){if(!ok)throw std::runtime_error(error);}
+static void require(bool ok,const char* error){if(!ok)exception_report::raise(error);}
 void stage(const fs::path& source,const fs::path& dest) {
     require(!fs::exists(dest),"Staging directory already exists");fs::create_directories(dest);
     uint64_t total=0;size_t entries=0;

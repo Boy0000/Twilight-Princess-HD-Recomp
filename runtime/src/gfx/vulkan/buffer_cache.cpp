@@ -12,6 +12,7 @@
 #include "render_prof.h"
 #include "runtime.h"
 #include "write_watch.h"
+#include "gfx/vulkan/draw_thread_locks.h"
 
 namespace gfxvk {
 namespace {
@@ -99,6 +100,7 @@ State& state() {
     if (heap < (1ull << 30)) b.budget = std::min<uint64_t>(b.budget, heap / 2);
     break;
   }
+  created->cache.keepShadow = buffer_cache_verify();  // verify() then never reads GPU memory
   LOG("[vulkan buffer cache] on%s: budget %llu MiB, %s memory, hints %s", buffer_cache_verify() ? " (verify mode)" : "",
       (unsigned long long)(b.budget >> 20),
       (b.flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local host-visible" : "host-visible",
@@ -122,15 +124,14 @@ bool buffer_cache_verify() {
   return verify;
 }
 
-// On by default on macOS (verified there: 0 mismatches in verify mode over long gameplay runs) and on
+// On by default on macOS (verified there: 0 mismatches in verify mode over long gameplay runs), on
 // desktop Linux (Steam Deck included; an RK3588 report in issue #50 went from a 20 fps lock to full speed
-// with it); off on Windows and Android until the verify run and the write-fault cost have been checked on
-// those hosts. TPHD_VK_BUFFER_CACHE=0|1 overrides the default everywhere.
-#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
+// with it) and on Android (issue #56: Galaxy S25 Ultra, 115.8 M verify checks with 0 mismatches and 0
+// protect failures; heavy Outset views 33.8 -> 47.0 presented fps, render thread 14.2 -> 10.4 ms/frame,
+// uploads 21.7 -> 10.1 MiB/frame) and on Windows (issue #91: RX 6700 XT, render thread 13-19% less,
+// uploads ~20 -> ~10 MiB/frame, no geometry problems over many sessions; the verify mode itself is
+// unusable there, it reads back non-host-cached memory). TPHD_VK_BUFFER_CACHE=0|1 overrides it.
 constexpr bool kBufferCacheDefault = true;
-#else
-constexpr bool kBufferCacheDefault = false;
-#endif
 
 bool buffer_cache_enabled() {
   static const bool enabled = [] {
@@ -163,6 +164,7 @@ void buffer_cache_mismatch(const char* what, const bufcache::Entry& e, uint32_t 
 }
 
 bool cached_guest_range(uint32_t addr, uint32_t size, int uploadKind, UploadSlice& out) {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   if (!addr || size < 16 || size > kMaxCachedRange || uint64_t(addr) + size > 0x100000000ull) return false;
   auto& cache = state().cache;
   bufcache::Entry* e;
@@ -184,6 +186,7 @@ bool cached_guest_range(uint32_t addr, uint32_t size, int uploadKind, UploadSlic
 }
 
 bool cached_native_indices(uint32_t addr, uint32_t size, UploadSlice& out, bufcache::Entry*& entry) {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   if (!addr || !size || size > kMaxCachedRange || uint64_t(addr) + size > 0x100000000ull) return false;
   auto& cache = state().cache;
   bufcache::Entry* e;
@@ -210,6 +213,7 @@ bool cached_native_indices(uint32_t addr, uint32_t size, UploadSlice& out, bufca
 }
 
 void buffer_cache_end_frame() {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   State* s = g_state.load(std::memory_order_acquire);
   if (!s) return;
   s->cache.set_frame(R.frame);
@@ -217,15 +221,18 @@ void buffer_cache_end_frame() {
 }
 
 void buffer_cache_invalidate_all() {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   if (State* s = g_state.load(std::memory_order_acquire)) s->cache.invalidate_all();
 }
 
 void buffer_cache_guest_invalidate(uint32_t flags, uint32_t addr, uint32_t size) {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   // GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER (1), UNIFORM_BLOCK (4); in command order on the render thread
   if ((flags & 5) && g_state.load(std::memory_order_acquire)) wwatch::hint(addr, size);
 }
 
 void buffer_cache_free(const std::vector<bufcache::Region>& regions) {
+  draw_locks::Guard locked(draw_locks::kBuffers);  // (draw threads: a shared cache)
   State* s = g_state.load(std::memory_order_acquire);
   if (!s) return;
   for (auto& r : regions) s->backing.release(r);

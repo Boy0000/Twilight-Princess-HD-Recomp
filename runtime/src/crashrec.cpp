@@ -12,6 +12,7 @@
 // <states>/crash_recovery.cfg. TPHD_CRASH_RECOVERY_INTERVAL=<seconds> (default 120).
 // Test aid: TPHD_TEST_CRASH_AT=<TV frame> crashes on purpose.
 #include "crashrec.h"
+#include "crash_context.h"
 
 #include <atomic>
 #include <chrono>
@@ -32,7 +33,7 @@ namespace {
 constexpr char kMagic[8] = {'W', 'W', 'H', 'D', 'I', 'N', 'P', '1'};
 struct Record {
     uint32_t seq;
-    uint8_t pad, touch, unused[2];
+    uint8_t pad, touch, virt, unused;  // virt: input::kVirt* (Jump, moon jump); 0 in older records
     uint32_t buttons;
     float lx, ly, rx, ry, tx, ty;
 };
@@ -138,6 +139,12 @@ int interval_seconds() {
 }
 
 void service() {
+    static auto next_context = std::chrono::steady_clock::time_point{};
+    auto context_now = std::chrono::steady_clock::now();
+    if (context_now >= next_context) {
+        crash_context::refresh();
+        next_context = context_now + std::chrono::seconds(1);
+    }
     bool on = enabled();
     // test aid: TPHD_TEST_CRASH_AT=<TV frame> crashes on purpose (checks the crash log and replay hints)
     static const uint64_t crash_at = getenv("TPHD_TEST_CRASH_AT") ? strtoull(getenv("TPHD_TEST_CRASH_AT"), nullptr, 10) : 0;
@@ -199,6 +206,7 @@ input::PadState read(int pad) {
                     p.buttons = r.buttons;
                     p.lx = r.lx; p.ly = r.ly; p.rx = r.rx; p.ry = r.ry;
                     p.touch = r.touch != 0;
+                    p.virt = r.virt;
                     p.tx = r.tx; p.ty = r.ty;
                     return p;
                 }
@@ -220,6 +228,7 @@ input::PadState read(int pad) {
             r.seq = g_rec_seq++;
             r.pad = (uint8_t)pad;
             r.touch = p.touch;
+            r.virt = (uint8_t)p.virt;
             r.buttons = p.buttons;
             r.lx = p.lx; r.ly = p.ly; r.rx = p.rx; r.ry = p.ry;
             r.tx = p.tx; r.ty = p.ty;

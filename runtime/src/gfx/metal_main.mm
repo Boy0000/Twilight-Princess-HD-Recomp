@@ -1,23 +1,118 @@
+#include "background_shaders.h"
+#include "perf_metrics.h"
+#include "gfx/capture_schedule.h"
+#include "savestate.h"
+#include "interp.h"
+#include "gfx/depth_peek.h"
 // Metal renderer: device, window, presentation, clears and copies.
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <atomic>
-#include <cmath>
-#include <vector>
-#include <set>
+#include <functional>
+#include <memory>
 
 #include "gx2/gx2.h"
 #include "gx2_texture_regs.h"
 #include "metal.h"
 #include "runtime.h"
+#include "dynres.h"
 #include "input.h"
+#include "../fixed_seed.h"
 
 // gameplay mods (runtime/src/mods): HUD drawn into the TV image
 
 namespace gfx {
 Renderer R;
+// GPU depth peeks for the game's sun visibility test (fork 73b54e1, Metal adaptation).
+// Peek command buffers committed early, with their answer, for peek_retire (render thread only).
+struct PendingPeek { id<MTLCommandBuffer> cmd; std::function<void(bool)> answer; };
+static std::vector<PendingPeek> g_pending_peeks;
+void flush();
+void peek_retire() {
+    auto pending = std::move(g_pending_peeks);
+    g_pending_peeks.clear();
+    for (auto& p : pending) {
+        [p.cmd waitUntilCompleted];
+        p.answer(p.cmd.status == MTLCommandBufferStatusCompleted);  // once: the handler may have done it
+    }
+}
+void peek_z(const uint32_t* cells, uint32_t n) {
+    depth_peek::AnswerGuard guard;  // answered here unless the copy's completion takes it over
+    const uint64_t ticket = depth_peek::next_ticket();  // one per request, in request order
+    Surface* depth = nullptr;
+    auto range = R.surfaces.equal_range(R.mainDepthAddr);
+    for (auto it = range.first; it != range.second; ++it) {
+        auto* s = it->second.get();
+        if (s->isDepth && s->width == 1280 && s->height == 720 && s->tex &&
+            (!depth || s->writeSeq > depth->writeSeq)) depth = s;
+    }
+    uint32_t points = std::min(n / 3,64u);
+    if (!depth || !points) return;
+    // Shader compile Fast: the game reads this depth buffer back, so draws into it keep the exact
+    // wait from now on; if one was left out in this frame already, the frame answers no peek and the
+    // game keeps its previous answers, from a complete frame
+    if (bgshaders::enabled()) bgshaders::tracker().peeked(depth->addr, R.frame);
+    if (bgshaders::tracker().left_out_in(depth->addr, R.frame)) { bgshaders::peek_withheld(); return; }
+    auto format = depth->tex.pixelFormat;
+    if (format != MTLPixelFormatDepth16Unorm && format != MTLPixelFormatDepth32Float &&
+        format != MTLPixelFormatDepth32Float_Stencil8) return;
+    id<MTLBuffer> staging = [R.device newBufferWithLength:points*256 options:MTLResourceStorageModeShared];
+    if (!staging) return;
+    std::vector<uint32_t> destinations(points);
+    end_encoder();
+    id<MTLBlitCommandEncoder> b = [command_buffer() blitCommandEncoder];
+    for (uint32_t i=0; i<points; i++) {
+        int x = depth_peek::pixel(cells[i*3],(uint32_t)depth->tex.width,640);
+        int y = depth_peek::pixel(cells[i*3+1],(uint32_t)depth->tex.height,480);
+        [b copyFromTexture:depth->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x,y,0)
+            sourceSize:MTLSizeMake(1,1,1) toBuffer:staging destinationOffset:i*256 destinationBytesPerRow:256
+            destinationBytesPerImage:256 options:format == MTLPixelFormatDepth32Float_Stencil8 ?
+                MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
+        destinations[i] = cells[i*3+2];
+    }
+    [b endEncoding];
+    auto answer = [staging, destinations, points, format, ticket] {
+        const uint8_t* raw = static_cast<const uint8_t*>(staging.contents);
+        std::vector<uint32_t> depths(points);
+        for (uint32_t i=0; i<points; i++) {
+            if (format == MTLPixelFormatDepth16Unorm) {
+                uint16_t v; memcpy(&v,raw+i*256,2);
+                depths[i] = v == 0xFFFF ? 0xFFFFFF : uint32_t(v) << 8;
+            } else {
+                float v; memcpy(&v,raw+i*256,4); depths[i] = depth_peek::from_float(v);
+            }
+        }
+        depth_peek::publish(ticket,destinations,depths);
+    };
+    // answered once: by the completion handler or by peek_retire, whichever comes first
+    auto once = std::make_shared<std::atomic<bool>>(false);
+    std::function<void(bool)> answerOnce = [answer, once](bool completed) {
+        if (once->exchange(true)) return;
+        if (completed) answer();  // a failed command buffer leaves the previous answers
+        depth_peek::answered();
+    };
+    id<MTLCommandBuffer> cmd = command_buffer();
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) { answerOnce(cb.status == MTLCommandBufferStatusCompleted); }];
+    guard.handed = true;
+    // the game reads the answers at its next step: commit this copy now; the render thread retires
+    // it while the game waits for it at its swap (peek_retire, depth_peek.h)
+    if (depth_peek::mode() == 2) {  // test: the former synchronous copy
+        void wait_idle();
+        wait_idle();
+        answerOnce(cmd.status == MTLCommandBufferStatusCompleted);
+    } else if (depth_peek::synchronous()) {
+        flush();
+        // peek_retire runs only while the game waits for an answer, which it rarely does (the
+        // completion handler usually answers first): without this, every peeked frame's command
+        // buffer and staging buffer stayed alive for the rest of the session
+        std::erase_if(g_pending_peeks, [](const PendingPeek& p) { return p.cmd.status >= MTLCommandBufferStatusCompleted; });
+        g_pending_peeks.push_back({cmd, answerOnce});
+    }
+}
+
+
 bool log_this_frame();
 
 // windows, full screen, the present shader and the composition of the screens: display.mm
@@ -51,15 +146,70 @@ id<MTLBuffer> guest_buffer(uint32_t addr, uint32_t* offset) {
 }
 
 // ---------------------------------------------------------------- command buffers
+static uint64_t commandFrame = 0, commandToken = 0;
+struct OverlayGpuTime {
+    id<MTLCommandBuffer> buffer = nil; // ARC retains it until a later frame can read the result.
+    uint64_t frame = 0, token = 0;
+};
+static std::array<OverlayGpuTime, 256> overlayGpuTimes;
+static bool overlayGpuPending = false;
+static void read_overlay_gpu_times() {
+    if (!perf::enabled()) {
+        if (overlayGpuPending) { overlayGpuTimes = {}; overlayGpuPending = false; }
+        return;
+    }
+    static uint64_t lastPoll = UINT64_MAX;
+    if (lastPoll == R.frame) return;
+    lastPoll = R.frame;
+    for (auto& q : overlayGpuTimes) {
+        if (!q.buffer || q.frame >= R.frame) continue;
+        auto status = q.buffer.status;
+        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) continue;
+        perf::timestamp_read(R.frame - q.frame);
+        double ns = status == MTLCommandBufferStatusCompleted
+            ? (q.buffer.GPUEndTime - q.buffer.GPUStartTime) * 1e9 : -1;
+        perf::gpu_complete(q.frame, q.token, ns);
+        q = {};
+    }
+}
 id<MTLCommandBuffer> command_buffer() {
-    if (!R.cmd) R.cmd = [R.queue commandBuffer];
+    if (!R.cmd) {
+        read_overlay_gpu_times();
+        R.cmd = [R.queue commandBuffer];
+        commandFrame = R.frame;
+        commandToken = perf::gpu_begin(commandFrame);
+    }
     return R.cmd;
 }
 
 uint32_t g_draws_since_commit = 0;
 std::atomic<uint64_t> g_gpu_ns{0};  // GPU busy time, for the periodic report
 
+// dynamic resolution (dynres.h): every command buffer's GPU interval while it is on
+static void dynres_time(id<MTLCommandBuffer> cb) {
+    if (!dynres::on()) return;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        if (b.status == MTLCommandBufferStatusCompleted && b.GPUEndTime > b.GPUStartTime)
+            dynres::gpu_interval(b.GPUStartTime * 1e9, b.GPUEndTime * 1e9);
+    }];
+}
+
 static void track_gpu_time(id<MTLCommandBuffer> cb) {
+    dynres_time(cb);
+    const uint64_t frame = commandFrame;
+    const uint64_t token = commandToken;
+    // Keep explicit profiler diagnostics, but add no timing completion handler while hidden.
+    static const bool diagnostic = [] {
+        const char* p = getenv("TPHD_PROFILE"); return p && !strcmp(p, "1");
+    }();
+    if (token) {
+        bool stored = false;
+        for (auto& q : overlayGpuTimes) if (!q.buffer) {
+            q = {cb, frame, token}; overlayGpuPending = true; stored = true; break;
+        }
+        if (!stored) perf::gpu_complete(frame, token, -1); // bounded storage; omit partial frames
+    }
+    if (!diagnostic) return;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
         double t = b.GPUEndTime - b.GPUStartTime;
         if (t > 0) g_gpu_ns += (uint64_t)(t * 1e9);
@@ -103,6 +253,7 @@ void wait_idle() {
     if (R.cmd) {
         id<MTLCommandBuffer> c = R.cmd;
         pool_retire(c);
+        dynres_time(c);
         [c commit];
         R.cmd = nil;
         [c waitUntilCompleted];
@@ -118,6 +269,7 @@ void init() {
     // GPU-visible guest memory: MEM2 (code data + heaps), runtime objects, foreground bucket, MEM1
     map_guest_range(0x10000000, 0x40000000);
     map_guest_range(0x60000000, 0x10000000);
+    map_guest_range(0x58000000, 0x00400000);  // a GameCube player model's vertex/index data (mods/player_models_core.h kArea)
     map_guest_range(0xE0000000, 0x04000000);
     map_guest_range(0xF4000000, 0x02000000);
     LOG("[gfx] Metal device: %s", R.device.name.UTF8String);
@@ -166,6 +318,7 @@ void clear_color(const uint32_t* regs, uint32_t cb, const float rgba[4]) {
     Surface* s = surface_from_color_buffer(cb, &first, &num);
     if (log_this_frame() && s)
         LOG("[clear] color %08X %ux%u fmt %X -> %.3f %.3f %.3f %.3f", s->addr, s->width, s->height, s->format, rgba[0], rgba[1], rgba[2], rgba[3]);
+    if (s) gamepad_backdrop_clear(s);
     clear_surface(s, rgba, false, 0, false, 0, first, num);
 }
 
@@ -194,82 +347,42 @@ void copy_to_scan(uint32_t cb, uint32_t target) {
     end_encoder();
     // the image as rendered (internal resolution); the present pass scales it to the window
     NSUInteger w = s->tex.width, h = s->tex.height;
-    if (!scr.tex || scr.tex.width != w || scr.tex.height != h || scr.tex.pixelFormat != s->tex.pixelFormat) {
-        MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:s->tex.pixelFormat
-                                                                                     width:w
-                                                                                    height:h
-                                                                                 mipmapped:NO];
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;  // render target: mod overlays
-        d.storageMode = MTLStorageModePrivate;
-        scr.tex = [R.device newTextureWithDescriptor:d];
+    auto fits = [&](id<MTLTexture> t) { return t.width == w && t.height == h && t.pixelFormat == s->tex.pixelFormat; };
+    if (!scr.tex || !fits(scr.tex)) {
+        // dynamic resolution (dynres.h): the scan textures of the previous sizes are kept for the next change
+        id<MTLTexture> kept = nil;
+        if (dynres::on()) {
+            for (auto it = scr.scanSpares.begin(); it != scr.scanSpares.end(); ++it)
+                if (fits(*it)) { kept = *it; scr.scanSpares.erase(it); break; }
+            if (scr.tex) scr.scanSpares.insert(scr.scanSpares.begin(), scr.tex);
+            while (scr.scanSpares.size() > size_t(2)) scr.scanSpares.pop_back();
+        }
+        if (kept) scr.tex = kept;
+        else {
+            MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:s->tex.pixelFormat
+                                                                                         width:w
+                                                                                        height:h
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;  // render target: mod overlays
+            d.storageMode = MTLStorageModePrivate;
+            scr.tex = [R.device newTextureWithDescriptor:d];
+        }
     }
+    if (!dynres::on() && !scr.scanSpares.empty()) scr.scanSpares.clear();
+    scr.dyn = s->dyn;  // the layout uses the size at the full internal resolution
+    scr.smoothed = (target & 1) && s->smoothedFrame == R.frame;  // (FXAA before the HUD, display.mm hud_layout)
     id<MTLBlitCommandEncoder> b = [command_buffer() blitCommandEncoder];
     [b copyFromTexture:s->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
             sourceSize:MTLSizeMake(w, h, 1) toTexture:scr.tex destinationSlice:0 destinationLevel:0
      destinationOrigin:MTLOriginMake(0, 0, 0)];
     [b endEncoding];
-}
-
-// Depth peeks (peekz.cpp): p = depth buffer image, then (x, y in its guest pixels, key) per point. The
-// pixels are copied when the GPU gets here; the answers go to peekz::publish when it is done (24-bit,
-// 0xFFFFFF = far).
-}  // namespace gfx
-namespace peekz { void publish(uint32_t key, uint32_t depth); }
-namespace gfx {
-void peek_z(const uint32_t* p, uint32_t n) {
-    Surface* depth = nullptr;
-    auto range = R.surfaces.equal_range(p[0]);
-    for (auto it = range.first; it != range.second; ++it) {
-        Surface* s = it->second.get();
-        if (s->isDepth && s->gpuWritten && s->tex && (!depth || s->writeSeq > depth->writeSeq)) depth = s;
-    }
-    uint32_t points = std::min<uint32_t>((n - 1) / 3, 64);
-    if (!depth || !points) return;
-    MTLPixelFormat format = depth->tex.pixelFormat;
-    if (format != MTLPixelFormatDepth32Float && format != MTLPixelFormatDepth32Float_Stencil8 && format != MTLPixelFormatDepth16Unorm) return;
-    id<MTLBuffer> staging = [R.device newBufferWithLength:points * 256 options:MTLResourceStorageModeShared];
-    if (!staging) return;
-    std::vector<uint32_t> xy(p + 1, p + 1 + points * 3);
-    end_encoder();
-    id<MTLBlitCommandEncoder> b = [command_buffer() blitCommandEncoder];
-    for (uint32_t i = 0; i < points; i++) {
-        NSUInteger x = std::min<NSUInteger>((NSUInteger)(xy[3 * i] * depth->sx), depth->tex.width - 1);
-        NSUInteger y = std::min<NSUInteger>((NSUInteger)(xy[3 * i + 1] * depth->sy), depth->tex.height - 1);
-        [b copyFromTexture:depth->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0)
-                sourceSize:MTLSizeMake(1, 1, 1) toBuffer:staging destinationOffset:i * 256 destinationBytesPerRow:256
-            destinationBytesPerImage:256
-                   options:format == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
-    }
-    [b endEncoding];
-    [command_buffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        if (cb.status != MTLCommandBufferStatusCompleted) return;
-        const uint8_t* raw = (const uint8_t*)staging.contents;
-        for (uint32_t i = 0; i < points; i++) {
-            uint32_t d;
-            if (format == MTLPixelFormatDepth16Unorm) {
-                uint16_t v;
-                memcpy(&v, raw + i * 256, 2);
-                d = v == 0xFFFF ? 0xFFFFFF : (uint32_t)v << 8;
-            } else {
-                float v;
-                memcpy(&v, raw + i * 256, 4);
-                d = !std::isfinite(v) || v >= 1.0f ? 0xFFFFFF : (uint32_t)(std::max(v, 0.0f) * 16777215.0f);
-            }
-            peekz::publish(xy[3 * i + 2], d);
-        }
-    }];
+    if (!(target & 1)) gamepad_backdrop_scan(s);
+    if (target & 1) ::mods::draw_overlay(command_buffer(), scr.tex);  // HUD of gameplay mods (stamina wheel)
 }
 
 // debug: TPHD_DUMP_FRAMES=100,300 writes the TV image of those frames to frame_<n>.png
-static std::set<uint64_t> g_dump_frames = [] {
-    std::set<uint64_t> f;
-    if (const char* e = getenv("TPHD_DUMP_FRAMES"))
-        for (const char* p = e; *p;) {
-            f.insert(strtoull(p, (char**)&p, 10));
-            while (*p == ',') p++;
-        }
-    return f;
-}();
+static const auto g_dump_frames = capture_schedule::parse(getenv("TPHD_DUMP_FRAMES"));
+static const auto g_dump_load_frames = capture_schedule::parse(getenv("TPHD_DUMP_LOAD_FRAMES"));
 
 // async: write the file when the GPU gets there instead of stalling (keeps frame timing intact)
 void set_tv_format(uint32_t gx2Format, bool tv) {
@@ -424,19 +537,12 @@ static void service_tv_dumps() {
         }
 }
 
-static void dump_tv(uint64_t frame) {
-    char name[64];
-    snprintf(name, sizeof name, "frame_%llu.png", (unsigned long long)frame);
-    dump_texture(R.tv.tex, name, true, R.tv.srgb);
-    if (R.drc.tex) {
-        snprintf(name, sizeof name, "frame_%llu_drc.png", (unsigned long long)frame);
-        dump_texture(R.drc.tex, name, true, R.drc.srgb);
-    }
+static void dump_tv(const std::string& stem) {
+    dump_texture(R.tv.tex, (stem + ".png").c_str(), true, R.tv.srgb);
+    if (R.drc.tex)
+        dump_texture(R.drc.tex, (stem + "_drc.png").c_str(), true, R.drc.srgb);
     static const bool present = getenv("TPHD_DUMP_PRESENT") != nullptr;
-    if (present) {
-        snprintf(name, sizeof name, "frame_%llu_present.png", (unsigned long long)frame);
-        request_present_dump(name);
-    }
+    if (present) request_present_dump(stem + "_present.png");
 }
 
 void with_autorelease_pool(void (*fn)()) {
@@ -458,7 +564,20 @@ void swap() {
     if (log_this_frame()) LOG("[frame] end %llu", (unsigned long long)R.frame);
     R.frame++;
     latch_res_scale();
-    if (g_dump_frames.count(R.frame)) dump_tv(R.frame);
+    static const bool passDumps = capture_schedule::pass_select(getenv("TPHD_DUMP_PASS")) != -2;
+    if (passDumps) {  // test aid TPHD_DUMP_PASS: the pass the swap named (gx2_core.cpp)
+        if (capture_schedule::g_pass_dump) dump_tv(capture_schedule::stem(capture_schedule::g_pass_dump - 1, false));
+    } else if (const uint64_t scripted = fixed_seed::script_frame(R.frame);  // (TV frame unless TPHD_TEST_FIXED_SEED)
+        capture_schedule::contains(g_dump_frames, scripted))
+        dump_tv(capture_schedule::stem(scripted, false));
+    const uint64_t loaded = g_dump_load_frames.empty() ? 0 : ss::last_load_frame();
+    if (capture_schedule::relative_due(g_dump_load_frames, R.frame, loaded)) {
+        dump_tv(capture_schedule::stem(R.frame - loaded, true));
+        LOG("[gfx] load-relative capture: load frame %llu, frame %llu, offset %llu, load step %llu, step %llu",
+            (unsigned long long)loaded, (unsigned long long)R.frame,
+            (unsigned long long)(R.frame - loaded), (unsigned long long)ss::last_load_step(),
+            (unsigned long long)interp::logic_steps());
+    }
     service_tv_dumps();
     const char* capture_begin_frame();
     static std::string pendingCapture;  // the TV image is dumped once the captured frame has been drawn
@@ -472,9 +591,11 @@ void swap() {
     if (const char* dir = capture_begin_frame()) pendingCapture = dir;
     @autoreleasepool {
         present_screens();
+        gamepad_backdrop_maintain();
         [command_buffer() addCompletedHandler:^(id<MTLCommandBuffer>) { g_frames_completed++; }];
         flush();
     }
+    perf::gpu_advance(R.frame);
     if (R.frame % 300 == 1) {
         // render thread CPU time (excludes sleeping and GPU waits), for performance comparisons
         timespec ts{};

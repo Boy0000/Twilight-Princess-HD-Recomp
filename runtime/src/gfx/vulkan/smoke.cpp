@@ -1,15 +1,44 @@
+#include "record_worker.h"
+#include "pass.h"
+#ifdef __ANDROID__
+#include "overlay/overlay.h"
+#include "platform/input_sdl.h"
+#endif
+#include "deferred_dispatch.h"
+#include "../../exception_report.h"
+#include "bc_decode.h"
+#include "bc_reference.h"
 // No game assets: assertions inspect data returned by the actual Vulkan device.
 #include "backend.h"
+#include "gfx/renderer.h"
+#include "gfx/depth_peek.h"
+#include "stereo.h"
+#include "../stereo_projection.h"
+#include "android_shared_image.h"
+#include "pipeline_trace.h"
+#include "present.h"
 #include "buffer_cache.h"
 #include "render_prof.h"
+#include "perf_metrics.h"
 #include "write_watch.h"
 #include "shaders.h"
 #include "gx2/gx2.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "runtime.h"
+#include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
+#include "hidden_tv.h"
+#include "input.h"
+#include "input_map.h"
+#include "gfx/display_modes.h"
+#include "platform/dual_display.h"
+#include "overlay/hostui.h"
+#ifdef __ANDROID__
+#include <SDL3/SDL.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <filesystem>
@@ -18,12 +47,14 @@
 #include <zlib.h>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
+namespace gx2 { void request_background_vulkan_cache_checkpoint(); }
 namespace gfxvk {
 extern uint64_t g_stat_full_checks, g_stat_uploads;
 void request_tv_dump(const std::string&,int);
 namespace {
-void require(bool condition,const char* message) { if(!condition)throw std::runtime_error(message); }
+void require(bool condition,const char* message) { if(!condition)exception_report::raise(message); }
 struct Image {
  Surface s;
  Image(uint32_t w,uint32_t h,uint32_t format,bool depth=false,uint32_t layers=1,uint32_t mips=1) {
@@ -36,9 +67,9 @@ std::vector<uint8_t> read_image(Surface& s,VkImageAspectFlags aspect,uint32_t by
  Buffer b=create_readback_buffer(size_t(w)*h*bytes);
  transition_image(&s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
  VkBufferImageCopy copy{};copy.imageSubresource={aspect,mip,layer,1};copy.imageExtent={w,h,1};
- auto cmd=command_buffer();vkCmdCopyImageToBuffer(cmd,s.image,s.layout,b.buffer,1,&copy);
+ auto cmd=command_buffer();record::vkCmdCopyImageToBuffer(cmd,s.image,s.layout,b.buffer,1,&copy);
  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
- vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+ record::vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
  try {flush();std::vector<uint8_t> result(size_t(w)*h*bytes);memcpy(result.data(),b.mapped,result.size());defer_buffer(b);return result;}
  catch(...){defer_buffer(b);throw;}
 }
@@ -48,29 +79,161 @@ void rgba_is(const std::vector<uint8_t>& data,const uint8_t rgba[4],const char* 
 void clear_image(Surface& s,const float rgba[4]) {
  transition_image(&s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
  VkClearColorValue value{};std::copy(rgba,rgba+4,value.float32);VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,s.mips,0,s.arrayLayers};
- vkCmdClearColorImage(command_buffer(),s.image,s.layout,&value,1,&range);mark_gpu_written(&s);
+ record::vkCmdClearColorImage(command_buffer(),s.image,s.layout,&value,1,&range);mark_gpu_written(&s);
+}
+// A colour placeholder used by a comparison instruction must retain colour tiling while
+// providing a Vulkan depth image. A subsequently rendered depth alias takes precedence.
+void colour_comparison_check() {
+ for (uint32_t tile : {1u,2u}) {
+  uint32_t addr=mem::host_alloc(4096,256);
+  memset(mem::ptr(addr),0,4096);
+  auto offset=[&](uint32_t x,uint32_t y) {
+   if(tile==1)return (y*8+x)*4;
+   return LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x,y,0,32,8,8,
+       Latte::E_HWTILEMODE::TM_1D_TILED_THIN1,false);
+  };
+  for(uint32_t y=0;y<4;++y)for(uint32_t x=0;x<4;++x) {
+   uint8_t rgba[4]={uint8_t((x+y*4)*17),uint8_t(255-x*17),uint8_t(y*31),255};
+   memcpy(mem::ptr(addr)+offset(x,y),rgba,4);
+  }
+  uint32_t words[7]={1u|(tile<<3)|(3u<<19),3u|(0x1au<<26),addr>>8,0,
+                    (1u<<19)|(2u<<22)|(3u<<25),0,0};
+  auto* color=sampled_texture(words,false);
+  require(color&&!color->fmt.depth,"comparison fixture colour upload failed");
+  auto* compared=sampled_texture(words,true);
+  require(compared&&compared!=color&&compared->fmt.pixel==VK_FORMAT_D32_SFLOAT,
+          "RGBA8 comparison texture was not converted to depth");
+  auto data=read_image(*compared,VK_IMAGE_ASPECT_DEPTH_BIT,4);
+  for(uint32_t i=0;i<16;++i) {
+   float value;memcpy(&value,data.data()+i*4,4);
+   require(std::abs(value-float(i)/15.0f)<0.000001f,"colour comparison upload/tiling differs");
+  }
+  SurfaceDesc depth;depth.addr=addr;depth.width=depth.height=4;depth.pitch=8;
+  depth.format=0x11;depth.isDepth=true;depth.tileMode=tile;
+  auto* rendered=find_or_create_surface(depth,true);
+  transition_image(rendered,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+  VkClearDepthStencilValue value{0.25f,0};VkImageSubresourceRange range{rendered->aspect,0,1,0,1};
+  record::vkCmdClearDepthStencilImage(command_buffer(),rendered->image,rendered->layout,&value,1,&range);
+  mark_gpu_written(rendered);
+  require(sampled_texture(words,true)==rendered,"rendered depth alias lost to the colour comparison placeholder");
+ }
+ fprintf(stderr,"[renderer smoke] colour comparison conversion, colour tiling and rendered depth alias passed\n");
+}
+
+// Texture upload paths against the guest bytes (the CPU side): a linear and a micro-tiled RGBA8 texture with random
+// texels, staged through own buffers and through the upload arena (TPHD_VK_TEXTURE_STAGING), and once more after the
+// texture budget released its image and the next lookup made it again (TPHD_VK_TEXTURE_BUDGET).
+void texture_path_check() {
+ constexpr uint32_t W=64,H=64;
+ uint32_t seed=0x2545F491u;
+ auto next=[&]{seed=seed*1664525u+1013904223u;return uint8_t(seed>>24);};
+ for(uint32_t tile:{1u,2u}) for(int staging:{0,1}) {
+  const uint32_t addr=mem::host_alloc(W*H*4,256);
+  auto offset=[&](uint32_t x,uint32_t y) {
+   if(tile==1)return (y*W+x)*4;
+   return LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x,y,0,32,W,H,Latte::E_HWTILEMODE::TM_1D_TILED_THIN1,false);
+  };
+  std::vector<uint8_t> expected(W*H*4);
+  for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x)for(uint32_t c=0;c<4;++c){
+   const uint8_t v=next();expected[(y*W+x)*4+c]=v;mem::ptr(addr)[offset(x,y)+c]=v;
+  }
+  SurfaceDesc d;d.addr=addr;d.width=W;d.height=H;d.pitch=W;d.format=0x1a;d.tileMode=tile;d.dim=1;
+  g_texture_staging_override=staging;
+  auto* s=find_or_create_surface(d,false);
+  upload_surface(s);
+  require(read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4)==expected,staging?"texture staged through the upload arena differs":"texture staged through its own buffer differs");
+  release_texture_image(s);
+  require(s->evicted&&!s->image,"texture budget did not release the image");
+  require(find_or_create_surface(d,false)==s&&s->image&&!s->evicted,"released texture was not made again by its lookup");
+  upload_surface(s);
+  require(read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4)==expected,"texture made again after its release differs");
+ }
+ g_texture_staging_override=-1;
+ fprintf(stderr,"[renderer smoke] texture uploads through own buffers and the upload arena, and after a budget release, match the guest bytes\n");
+}
+void bc_surface_check() {
+ for (uint32_t format : {0x31u,0x431u,0x32u,0x432u,0x33u,0x433u,0x34u,0x234u,0x35u,0x235u}) {
+  SurfaceDesc d;d.addr=mem::host_alloc(65536,256);d.mipAddr=mem::host_alloc(65536,256);
+  d.width=16;d.height=16;d.pitch=4;d.slices=2;d.mips=2;d.format=format;d.dim=5;
+  memset(mem::ptr(d.addr),0,65536);memset(mem::ptr(d.mipAddr),0,65536);
+  auto* s=find_or_create_surface(d,false);
+  if(!s->bcDecoded)continue;
+  upload_surface(s);auto uploads=g_stat_uploads;upload_surface(s);
+  require(g_stat_uploads==uploads,"BC upload cache did not hit");
+  const unsigned type=(format&63)-0x30,mode=type|((format&0x200)?256:0);
+  auto expected=[&](uint8_t fill){std::vector<uint8_t> block(bc::block_bytes(type),fill);return bc::pixel(block.data(),type,mode&256,0);};
+  auto zero=expected(0),changed=expected(255);
+  for(unsigned level=0;level<2;++level)for(unsigned layer=0;layer<2;++layer)
+   rgba_is(read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4,level,layer),zero.data(),"BC mip/layer upload differs");
+  memset(mem::ptr(d.mipAddr),255,65536);invalidate(2,d.mipAddr+16,4);upload_surface(s);
+  require(g_stat_uploads==uploads+1,"BC partial invalidation did not re-upload");
+  for(unsigned layer=0;layer<2;++layer){
+   rgba_is(read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4,0,layer),zero.data(),"BC mip invalidation modified base");
+   rgba_is(read_image(*s,VK_IMAGE_ASPECT_COLOR_BIT,4,1,layer),changed.data(),"BC changed mip/layer differs");
+  }
+ }
+ fprintf(stderr,"[renderer smoke] BC production uploads, sRGB/signed views, mip/layer cache and invalidation passed\n");
+}
+void completed_scan_retention_check() {
+ require(R.tv.scan && R.tv.scan->image, "completed scan missing for repeat check");
+ const auto frame = R.frame;
+ const auto original = read_image(*R.tv.scan, VK_IMAGE_ASPECT_COLOR_BIT, 4);
+ const auto before = compose_offscreen(R.tv, 64, 64, false);
+ // The real-game diagnostic also captures GamePad. Exercise its published
+ // scan when this smoke configuration supplies one, without changing setup.
+ Surface* drcScan = R.drc.scan && R.drc.scan->image ? R.drc.scan.get() : nullptr;
+ const auto drcBefore = drcScan ? read_image(*drcScan, VK_IMAGE_ASPECT_COLOR_BIT, 4) : std::vector<uint8_t>{};
+ Image next(64, 64, 0x1a);
+ const float blue[4] = {0, 0, 1, 1};
+ clear_image(next.s, blue);
+ if (R.tv.buildingScan) destroy_surface_image(R.tv.buildingScan.get());
+ R.tv.buildingScan = std::make_unique<Surface>(std::move(next.s));
+ next.s = {};
+ R.tv.buildingScanDirty = true; R.tv.buildingScanSrgb = false;
+ begin_pipeline_pending_frame();
+ std::this_thread::sleep_for(std::chrono::milliseconds(20));
+ present_completed_frame_while_pipeline_pending();
+ require(R.frame == frame, "repeated presentation advanced guest frame state");
+ require(read_image(*R.tv.scan, VK_IMAGE_ASPECT_COLOR_BIT, 4) == original,
+         "pending presentation exposed or modified the next scan image");
+ if (drcScan) require(R.drc.scan.get() == drcScan &&
+     read_image(*drcScan, VK_IMAGE_ASPECT_COLOR_BIT, 4) == drcBefore,
+     "pending presentation modified the published GamePad scan");
+ const auto repeated = compose_offscreen(R.tv, 64, 64, false);
+ require(repeated == before, "repeated completed composition differs pixel-for-pixel");
+ swap();
+ const uint8_t rgba[4] = {0, 0, 255, 255};
+ rgba_is(read_image(*R.tv.scan, VK_IMAGE_ASPECT_COLOR_BIT, 4), rgba,
+         "completed next scan was not published at swap");
+ if (const char* path = std::getenv("TPHD_VK_PENDING_PROOF_DIR")) {
+  std::filesystem::create_directories(path);
+  write_rgba_png(std::string(path) + "/completed.png", 64, 64, before);
+  write_rgba_png(std::string(path) + "/repeated.png", 64, 64, repeated);
+  write_rgba_png(std::string(path) + "/resumed.png", 64, 64, compose_offscreen(R.tv, 64, 64, false));
+ }
+ fprintf(stderr, "[renderer smoke] pending presentation retained completed pixels; next scan published only at swap\n");
 }
 void upload_arena_check() {
- const uint64_t before=R.uploadAllocations;
+ const uint64_t before=draw_counters().uploadAllocations;
  auto a=allocate_upload(16,256),b=allocate_upload(16,256);
  require(a.buffer==b.buffer&&a.offset!=b.offset,"arena slices alias or fail pooling");
  require(a.offset%256==0&&b.offset%256==0,"arena alignment failed");
  memset(a.mapped,0x31,16);memset(b.mapped,0x72,16);
  Buffer out=create_readback_buffer(32);
  VkBufferCopy ca{a.offset,0,16},cb{b.offset,16,16};
- auto cmd=command_buffer();vkCmdCopyBuffer(cmd,a.buffer,out.buffer,1,&ca);vkCmdCopyBuffer(cmd,b.buffer,out.buffer,1,&cb);
+ auto cmd=command_buffer();record::vkCmdCopyBuffer(cmd,a.buffer,out.buffer,1,&ca);record::vkCmdCopyBuffer(cmd,b.buffer,out.buffer,1,&cb);
  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=out.buffer;barrier.size=VK_WHOLE_SIZE;
- vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);flush();
+ record::vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);flush();
  auto bytes=static_cast<uint8_t*>(out.mapped);for(int i=0;i<32;i++)require(bytes[i]==(i<16?0x31:0x72),"arena GPU snapshots corrupted");
  auto reuse=allocate_upload(16,256);require(reuse.buffer==a.buffer&&reuse.offset==a.offset,"arena failed fence reuse");
- require(R.uploadAllocations<=before+1,"arena allocated per slice");defer_buffer(out);command_buffer();flush();
+ require(draw_counters().uploadAllocations<=before+1,"arena allocated per slice");defer_buffer(out);command_buffer();flush();
  fprintf(stderr,"[renderer smoke] immutable upload arena GPU snapshots and fence reuse passed\n");
 }
 std::vector<uint8_t> read_buffer(VkBuffer source,VkDeviceSize offset,uint32_t size) {
  Buffer out=create_readback_buffer(size);
- VkBufferCopy copy{offset,0,size};auto cmd=command_buffer();vkCmdCopyBuffer(cmd,source,out.buffer,1,&copy);
+ VkBufferCopy copy{offset,0,size};auto cmd=command_buffer();record::vkCmdCopyBuffer(cmd,source,out.buffer,1,&copy);
  VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=out.buffer;barrier.size=VK_WHOLE_SIZE;
- vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+ record::vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
  try {flush();std::vector<uint8_t> result(static_cast<uint8_t*>(out.mapped),static_cast<uint8_t*>(out.mapped)+size);defer_buffer(out);return result;}
  catch(...){defer_buffer(out);throw;}
 }
@@ -104,9 +267,11 @@ void buffer_cache_check() {
  fprintf(stderr,"[renderer smoke] buffer cache hit, write fault, GX2Invalidate, reset and index readback passed\n");
 }
 void asynchronous_submission_check() {
- constexpr uint32_t submissions=10, payloadSize=16, regionSize=payloadSize*3;
+ // every ring size (TPHD_VK_SUBMISSION_POOL): each slot is used at least twice
+ const uint32_t ring=uint32_t(R.submissions.size()), submissions=ring+6;
+ constexpr uint32_t payloadSize=16, regionSize=payloadSize*3;
  Buffer out=create_readback_buffer(submissions*regionSize);
- std::array<UploadSlice,4> firstSlices{};
+ std::vector<UploadSlice> firstSlices(ring);
  for(uint32_t submission=0;submission<submissions;++submission) {
   auto a=allocate_upload(payloadSize,256),b=allocate_upload(payloadSize,256);
   require(a.buffer==b.buffer&&a.offset!=b.offset,"async submission slices alias");
@@ -128,16 +293,16 @@ void asynchronous_submission_check() {
   VkBufferCopy first{a.offset,submission*regionSize,payloadSize};
   VkBufferCopy second{b.offset,submission*regionSize+payloadSize,payloadSize};
   VkBufferCopy toTemporary{a.offset,0,payloadSize};
-  vkCmdCopyBuffer(cmd,a.buffer,out.buffer,1,&first);
-  vkCmdCopyBuffer(cmd,b.buffer,out.buffer,1,&second);
-  vkCmdCopyBuffer(cmd,a.buffer,temporary.buffer,1,&toTemporary);
+  record::vkCmdCopyBuffer(cmd,a.buffer,out.buffer,1,&first);
+  record::vkCmdCopyBuffer(cmd,b.buffer,out.buffer,1,&second);
+  record::vkCmdCopyBuffer(cmd,a.buffer,temporary.buffer,1,&toTemporary);
   VkBufferMemoryBarrier transfer{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   transfer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;transfer.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
   transfer.srcQueueFamilyIndex=transfer.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
   transfer.buffer=temporary.buffer;transfer.size=VK_WHOLE_SIZE;
-  vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&transfer,0,nullptr);
+  record::vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&transfer,0,nullptr);
   VkBufferCopy fromTemporary{0,submission*regionSize+payloadSize*2,payloadSize};
-  vkCmdCopyBuffer(cmd,temporary.buffer,out.buffer,1,&fromTemporary);
+  record::vkCmdCopyBuffer(cmd,temporary.buffer,out.buffer,1,&fromTemporary);
   defer_buffer(temporary);
   flush_async();
  }
@@ -145,7 +310,7 @@ void asynchronous_submission_check() {
  host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
  host.srcQueueFamilyIndex=host.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
  host.buffer=out.buffer;host.size=VK_WHOLE_SIZE;
- vkCmdPipelineBarrier(command_buffer(),VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&host,0,nullptr);
+ record::vkCmdPipelineBarrier(command_buffer(),VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&host,0,nullptr);
  flush();
  auto* bytes=static_cast<uint8_t*>(out.mapped);
  for(uint32_t submission=0;submission<submissions;++submission)
@@ -156,9 +321,48 @@ void asynchronous_submission_check() {
    require(bytes[offset+payloadSize*2]==uint8_t(submission*19+byte),"async deferred temporary copy differs");
   }
  for(const auto& slot:R.submissions)
-  require(!slot.pending&&slot.garbageBuffers.empty()&&slot.garbageImages.empty(),"async drain left pending resources");
+  require(!slot.pending&&slot.garbageBuffers.empty()&&slot.garbageImages.empty()&&slot.garbageFramebuffers.empty(),"async drain left pending resources");
  defer_buffer(out);flush();
- fprintf(stderr,"[renderer smoke] ten async submissions, immutable snapshots, slot wrap and deferred retirement passed\n");
+ fprintf(stderr,"[renderer smoke] %u async submissions on %u slots, immutable snapshots, slot wrap and deferred retirement passed\n",submissions,ring);
+}
+// The fallback must resolve framebuffer handles before capture, then invalidate
+// them at view deferral even though their native begin commands are not emitted.
+void renderpass_retirement_check() {
+ if(!R.renderPasses)return;
+ end_encoder();
+ for(uint32_t i=0;i<10;++i) {
+  Surface surface;surface.width=surface.height=8;surface.format=0x1a;surface.fmt=format_info(surface.format,false);
+  create_surface_image(&surface,true,VkExtent3D{8,8,1});
+  transition_image(&surface,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  auto cmd=command_buffer();
+  const auto cached=pass_caches().framebuffer_count();
+  const auto retired=R.garbageFramebuffers.size();
+  VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+  attachment.imageView=surface.view;attachment.imageLayout=surface.layout;
+  attachment.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;attachment.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+  rendering.renderArea.extent={8,8};rendering.layerCount=1;
+  rendering.colorAttachmentCount=1;rendering.pColorAttachments=&attachment;
+  DeferredCommands captured;
+  auto* pod = record_worker_commands();
+  const size_t commandsBefore = pod ? pod->command_count() : 0;
+  if (!pod) captured.start_capture();
+  begin_pass(cmd,rendering,[&] { return color_pass(surface.fmt.pixel,surface.layout); });
+  end_pass(cmd);
+  require((pod ? pod->command_count()-commandsBefore : captured.command_count())==2,
+      "classic begin/end did not enter the owned command stream");
+  require(pass_caches().framebuffer_count()==cached+1,"captured framebuffer was not resolved at recording time");
+  destroy_surface_image(&surface);
+  require(pass_caches().framebuffer_count()==cached,"view deferral retained a framebuffer cache entry");
+  require(R.garbageFramebuffers.size()==retired+1,"framebuffer did not share its view's submission retirement");
+  if (!pod) captured.finish_exact();
+  flush_async();
+ }
+ wait_idle();
+ for(const auto& slot:R.submissions)
+  require(slot.garbageFramebuffers.empty()&&slot.garbageImages.empty(),"framebuffer/view retirement survived the submission drain");
+ fprintf(stderr,"[renderer smoke] captured render passes, immediate invalidation and ten fenced framebuffer retirements passed\n");
 }
 // Scaled depth copies without blits (surfaces.cpp draw_depth_copy). Vulkan makes blits of depth/stencil
 // formats optional and Adreno drivers report none for some, so resizing a depth target (a resolution or
@@ -189,7 +393,7 @@ void depth_copy_check() {
    Buffer staging=create_buffer(texels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
    require(staging.mapped!=nullptr,"depth copy staging buffer is not mapped");memcpy(staging.mapped,texels.data(),texels.size());
    VkBufferImageCopy copy{};copy.imageSubresource={aspect,0,layer,1};copy.imageExtent={s.extent.width,s.extent.height,1};
-   vkCmdCopyBufferToImage(command_buffer(),staging.buffer,s.image,s.layout,1,&copy);defer_buffer(staging);
+   record::vkCmdCopyBufferToImage(command_buffer(),staging.buffer,s.image,s.layout,1,&copy);defer_buffer(staging);
   }
   mark_gpu_written(&s);
  };
@@ -229,7 +433,7 @@ void depth_copy_check() {
    Image dst(48,32,format,true,1);
    transition_image(&dst.s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
    VkClearDepthStencilValue value{0.75f,0x33};VkImageSubresourceRange range{dst.s.aspect,0,1,0,1};
-   vkCmdClearDepthStencilImage(command_buffer(),dst.s.image,dst.s.layout,&value,1,&range);
+   record::vkCmdClearDepthStencilImage(command_buffer(),dst.s.image,dst.s.layout,&value,1,&range);
    resample(&src.s,&dst.s,1,0.5f,0.75f,30,21);
    check(dst.s,20,18,30,21,1,"drawn partial depth copy differs",0.75f,0x33);
   }
@@ -245,7 +449,7 @@ void depth_copy_check() {
   Image part(48,32,0x11,true,1);
   transition_image(&part.s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
   VkClearDepthStencilValue value{0.75f,0x33};VkImageSubresourceRange range{part.s.aspect,0,1,0,1};
-  vkCmdClearDepthStencilImage(command_buffer(),part.s.image,part.s.layout,&value,1,&range);
+  record::vkCmdClearDepthStencilImage(command_buffer(),part.s.image,part.s.layout,&value,1,&range);
   resample(&src.s,&part.s,1,0.5f,0.75f,30,21);
   check(part.s,20,18,0,0,1,"unscalable partial depth copy changed the destination",0.75f,0x33);
  }
@@ -268,6 +472,66 @@ void depth_copy_check() {
  g_depthCopyOverride=override;
  fprintf(stderr,"[renderer smoke] depth/stencil target resized by aspect ratio and resolution without blits passed\n");
 }
+// The bloom chain's targets keep the console's size (issue #307) while the chain draws them, also
+// through the other passes into its levels; a target the game later puts at the same address gets
+// the internal resolution once the chain has left it. After the chain has been idle (the pause
+// menu), its helper pass drawing a level first keeps the level as it is.
+void bloom_chain_size_check() {
+ set_res_scale(2);latch_res_scale();
+ const gfx::SizeRequest chain=gfx::size_request(gfx::ProgramKind::BloomChain),
+                        helper=gfx::size_request(gfx::ProgramKind::BloomHelper);
+ SurfaceDesc d;d.addr=mem::host_alloc(60*40*4,256);d.width=60;d.height=33;d.pitch=64;d.format=0x1A;d.dim=1;d.slices=1;
+ d.sizeRequest=chain;Surface* level=find_or_create_surface(d,true);
+ require(level&&level->extent.width==60&&level->extent.height==33,"bloom chain level is not at the console's size");
+ d.sizeRequest={};
+ require(find_or_create_surface(d,true)==level&&level->extent.width==60,"a pass between the chain's levels rescaled a level");
+ R.frame+=gfx::SizeClaim::kIdleFrames+1;
+ require(find_or_create_surface(d,true)==level&&level->extent.width==120&&level->extent.height==66,
+         "a target at a level's address the chain has left kept the console's size");
+ d.sizeRequest=chain;
+ require(find_or_create_surface(d,true)==level&&level->extent.width==60,"the chain's next draw did not restore the console's size");
+ const VkImage image=level->image;
+ R.frame+=80;
+ d.sizeRequest=helper;
+ require(find_or_create_surface(d,true)==level&&level->image==image,"the chain's helper pass after an idle chain resized a level");
+ d.sizeRequest={};
+ require(find_or_create_surface(d,true)==level&&level->image==image,"the helper pass did not renew the chain's claim");
+ set_res_scale(1);latch_res_scale();
+ fprintf(stderr,"[renderer smoke] bloom chain targets keep the console's size until the chain leaves them\n");
+}
+// Full-size torchlight: the point-light buffer's depth copy gets twice the internal resolution once the
+// lights claim it, keeps it while only its own pass draws it (no light on screen, the pause menu), and
+// returns to the internal resolution once only other passes draw it. A clear of the light buffer
+// leaves its claim alone.
+void light_target_size_check() {
+ const bool fullLight=render::full_light();render::set_full_light(true);
+ set_res_scale(2);latch_res_scale();
+ const gfx::SizeRequest lights=gfx::size_request(gfx::ProgramKind::PointLight),
+                        depthCopy=gfx::size_request(gfx::ProgramKind::DepthDownsample);
+ SurfaceDesc d;d.addr=mem::host_alloc(64*36*4,256);d.width=64;d.height=36;d.pitch=64;d.format=0x1A;d.dim=1;d.slices=1;
+ d.sizeRequest=depthCopy;Surface* copy=find_or_create_surface(d,true);
+ require(copy&&copy->extent.width==128&&copy->extent.height==72,"the depth downsample claimed the light size by itself");
+ copy->sizeClaim.request(lights,R.frame);  // a point-light pass reads it
+ require(find_or_create_surface(d,true)==copy&&copy->extent.width==256&&copy->extent.height==144,
+         "the lights' claim did not double the depth copy");
+ const VkImage image=copy->image;
+ for(int i=0;i<80;++i) {
+  ++R.frame;
+  require(find_or_create_surface(d,true)==copy&&copy->image==image,"the depth copy was resized while no light was drawn");
+ }
+ R.frame+=gfx::SizeClaim::kIdleFrames+1;d.sizeRequest={};
+ require(find_or_create_surface(d,true)==copy&&copy->extent.width==128,"a target at the depth copy's address kept the light size");
+ // the light buffer: the game clears it before the lights draw it, also after the pause menu
+ SurfaceDesc b=d;b.addr=mem::host_alloc(64*36*4,256);b.sizeRequest=lights;Surface* buffer=find_or_create_surface(b,true);
+ require(buffer&&buffer->extent.width==256,"the point lights' draw did not double the light buffer");
+ const VkImage bufferImage=buffer->image;
+ R.frame+=157;b.sizeRequest={};b.sizeRequest.keeps=true;
+ require(find_or_create_surface(b,true)==buffer&&buffer->image==bufferImage,"a clear after the pause menu resized the light buffer");
+ b.sizeRequest=lights;
+ require(find_or_create_surface(b,true)==buffer&&buffer->image==bufferImage,"the lights' draw after the clear resized the light buffer");
+ render::set_full_light(fullLight);set_res_scale(1);latch_res_scale();
+ fprintf(stderr,"[renderer smoke] the point-light depth copy keeps the light size while the lights claim it\n");
+}
 // Volume render targets (issue #53, the Picto Box): the game renders 8x8x8 colour-grading volumes
 // slice by slice (GX2 colour buffers of a 3D surface, the view selecting the slice) and samples them
 // as 3D textures. The render target must be a volume whose slices are attachments, and the sampled
@@ -287,14 +551,14 @@ void volume_target_check() {
  VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(s,selected);target.imageLayout=s->layout;
  target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[1]=1;target.clearValue.color.float32[3]=1;
  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea.extent={w,h};ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
- auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;end_encoder();mark_gpu_written(s);
+ auto cmd=command_buffer();begin_pass(cmd,ri,[&] { return color_pass(s->fmt.pixel,s->layout); });pass_state().rendering=true;end_encoder();mark_gpu_written(s);
  auto read_slice=[&](uint32_t z) {
   Buffer b=create_readback_buffer(w*h*4);
   transition_image(s,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
   VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageOffset={0,0,int32_t(z)};copy.imageExtent={w,h,1};
-  auto c=command_buffer();vkCmdCopyImageToBuffer(c,s->image,s->layout,b.buffer,1,&copy);
+  auto c=command_buffer();record::vkCmdCopyImageToBuffer(c,s->image,s->layout,b.buffer,1,&copy);
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=b.buffer;barrier.size=VK_WHOLE_SIZE;
-  vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
+  record::vkCmdPipelineBarrier(c,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,1,&barrier,0,nullptr);
   try {flush();std::vector<uint8_t> result(w*h*4);memcpy(result.data(),b.mapped,result.size());defer_buffer(b);return result;}
   catch(...){defer_buffer(b);throw;}
  };
@@ -311,22 +575,56 @@ void volume_target_check() {
  require(other&&other!=s&&other->imageType==VK_IMAGE_TYPE_2D,"a 2D sampled view got the rendered volume");
  fprintf(stderr,"[renderer smoke] volume render target slice, clear isolation and 3D sampling passed\n");
 }
-void triangle(Surface& s) {
+float triangle(Surface& s, float eyeOffset=0, float clipW=1,
+               VkFormat rgbFormat=VK_FORMAT_UNDEFINED, bool fallback=false,
+               std::vector<uint8_t>* image=nullptr,
+               VkDescriptorSetLayout textureLayout=VK_NULL_HANDLE, VkDescriptorSet textures=VK_NULL_HANDLE) {
  struct Resources {
   VkShaderModule vs=VK_NULL_HANDLE,ps=VK_NULL_HANDLE;VkPipelineLayout layout=VK_NULL_HANDLE;VkPipeline pipeline=VK_NULL_HANDLE;
   ~Resources(){if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
  } objects;
  auto module=[&](const char* glsl,bool vertex,VkShaderModule& result) {
-  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
+  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())exception_report::raise("smoke GLSL compilation: "+error);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
  };
- module("#version 450\nvoid main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));gl_Position=vec4(p[gl_VertexIndex],0,1);}",true,objects.vs);
- module("#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}",false,objects.ps);
- VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
+ float projection[16]={1,0,0,0, 0,1,0,0, 0,0,-1.01f,-.1f, 0,0,-1,0};
+ if (clipW==1) { projection[11]=0;projection[14]=0;projection[15]=1; }
+ stereo::project_eye(projection,eyeOffset,4);
+ std::string vertexSource="#version 450\nlayout(push_constant) uniform Camera { vec4 row; } camera; void main(){vec2 p[3]=vec2[3](vec2(-0.8,-0.8),vec2(0.8,-0.8),vec2(0,0.8));float w="+std::to_string(clipW)+";vec4 view=vec4(p[gl_VertexIndex]*w,-w,1);gl_Position=vec4(dot(camera.row,view),view.y,0,w);}";
+ UploadSlice rgb;
+ uint32_t componentBytes=rgbFormat==VK_FORMAT_R8G8B8_UINT?1:rgbFormat==VK_FORMAT_R16G16B16_UINT?2:4;
+ if(rgbFormat!=VK_FORMAT_UNDEFINED) {
+  const std::string declaration=fallback?vk::vertex_fallback_declaration("attrDataSem0",1):"in uvec4 attrDataSem0;\n";
+  vertexSource.insert(vertexSource.find('\n')+1,"layout(location=0) "+declaration+"layout(location=0) flat out uint valid;\n");
+  vertexSource.insert(vertexSource.rfind('}'),"valid=all(equal(attrDataSem0,uvec4(17,93,201,1)))?1u:0u;");
+  // Three tightly packed RGB vertices; the split never fetches beyond RGB.
+  rgb=allocate_upload(9*componentBytes,4);
+  std::memset(rgb.mapped,0,rgb.size);
+  const uint32_t values[3]={17,93,201};
+  for(uint32_t v=0;v<3;++v)for(uint32_t lane=0;lane<3;++lane)
+   std::memcpy(static_cast<uint8_t*>(rgb.mapped)+(v*3+lane)*componentBytes,&values[lane],componentBytes);
+ }
+ module(vertexSource.c_str(),true,objects.vs);
+ module(textureLayout
+     ? "#version 450\nlayout(set=0,binding=0) uniform sampler2D a;layout(set=0,binding=1) uniform sampler2D b;layout(location=0) out vec4 color;void main(){color=(textureLod(a,vec2(.5),0)+textureLod(b,vec2(.5),1))*.5;}"
+     : rgbFormat==VK_FORMAT_UNDEFINED
+     ? "#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(1,0,0,1);}"
+     : "#version 450\nlayout(location=0) flat in uint valid;layout(location=0) out vec4 color;void main(){color=valid==1u?vec4(1,0,0,1):vec4(0,1,0,1);}",false,objects.ps);
+ VkPushConstantRange stereoRange{VK_SHADER_STAGE_VERTEX_BIT,0,16};
+ VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};if(textureLayout){layout.setLayoutCount=1;layout.pSetLayouts=&textureLayout;}layout.pushConstantRangeCount=1;layout.pPushConstantRanges=&stereoRange;vk_check(vkCreatePipelineLayout(R.device,&layout,nullptr,&objects.layout),"smoke pipeline layout");
  VkPipelineShaderStageCreateInfo stages[2]{};
  for(auto& stage:stages){stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;stage.pName="main";}
  stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=objects.vs;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=objects.ps;
  VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+ VkVertexInputBindingDescription rgbBinding{0,3*componentBytes,VK_VERTEX_INPUT_RATE_VERTEX};
+ VkVertexInputAttributeDescription rgbAttributes[2]={
+  {0,0,fallback?vk::split_vertex_format(rgbFormat):rgbFormat,0},
+  {1,0,vk::vertex_tail_format(rgbFormat),vk::vertex_tail_offset(rgbFormat)}};
+ if(rgbFormat!=VK_FORMAT_UNDEFINED) {
+  vertex.vertexBindingDescriptionCount=1;vertex.vertexAttributeDescriptionCount=fallback?2:1;
+  vertex.pVertexBindingDescriptions=&rgbBinding;vertex.pVertexAttributeDescriptions=rgbAttributes;
+ }
+
  VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};assembly.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
  VkViewport viewport{0,0,float(s.extent.width),float(s.extent.height),0,1};VkRect2D scissor{{0,0},{s.extent.width,s.extent.height}};
  VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=vp.scissorCount=1;vp.pViewports=&viewport;vp.pScissors=&scissor;
@@ -335,21 +633,373 @@ void triangle(Surface& s) {
  VkPipelineColorBlendAttachmentState attachment{};attachment.colorWriteMask=0xf;
  VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blend.attachmentCount=1;blend.pAttachments=&attachment;
  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};rendering.colorAttachmentCount=1;rendering.pColorAttachmentFormats=&s.fmt.pixel;
- VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};info.pNext=&rendering;info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;
- vk_check(vkCreateGraphicsPipelines(R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
+ VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};pipeline_targets(info,rendering);info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;
+ vk_check(stutter::create_graphics(R.frame, "smoke_pipeline", R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
  R.pipelineCacheDirty=true;
  R.pipelineCacheChangedFrame=R.frame;
  transition_image(&s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
  VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(&s,0);target.imageLayout=s.layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[3]=1;
  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
- auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
+ auto cmd=command_buffer();begin_pass(cmd,ri,[&] { return color_pass(s.fmt.pixel,s.layout); });pass_state().rendering=true;record::vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);record::vkCmdPushConstants(cmd,objects.layout,VK_SHADER_STAGE_VERTEX_BIT,0,16,projection);if(textures)record::vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,1,&textures,0,nullptr);if(rgbFormat!=VK_FORMAT_UNDEFINED)record::vkCmdBindVertexBuffers(cmd,0,1,&rgb.buffer,&rgb.offset);
+ record::vkCmdDraw(cmd,3,1,0,0);end_encoder();mark_gpu_written(&s);flush();
  auto pixels=read_image(s,VK_IMAGE_ASPECT_COLOR_BIT,4);
+ if(image)*image=pixels;
  size_t center=(size_t(s.extent.height/2)*s.extent.width+s.extent.width/2)*4;
  require(pixels[center]==255&&pixels[center+1]==0&&pixels[center+2]==0&&pixels[center+3]==255,"triangle center pixel differs");
  require(pixels[0]==0&&pixels[1]==0&&pixels[2]==0&&pixels[3]==255,"triangle background pixel differs");
  size_t red=0;for(size_t i=0;i<pixels.size();i+=4)if(pixels[i]==255)++red;
  require(red>size_t(s.extent.width)*s.extent.height/5&&red<size_t(s.extent.width)*s.extent.height/2,"triangle rasterized area differs");
  fprintf(stderr,"[renderer smoke] generated GLSL triangle/readback passed (%zu red pixels)\n",red);
+ double sum=0;for(size_t i=0;i<pixels.size();i+=4)if(pixels[i]==255)sum+=(i/4)%s.extent.width;
+ return float(sum/red);
+}
+void stereo_geometry_check() {
+ // Exercise the real remapped-uniform path, including a stale HUD register
+ // range beside a world projection. Each eye must get an immutable snapshot.
+ std::vector<uint32_t> regs(0x10000);
+ const uint32_t base=mmSQ_ALU_CONSTANT0_0+0x400;
+ const float camera[16]={2,0,0,0, 0,3,0,0, 0,0,-1.01f,-20, 0,0,-1,0};
+ // An HD layout's projection (fovy 40, near 1, far 10000), its x row narrowed for the TV.
+ const float layout[16]={1.4f,0,0,0, 0,2.74748f,0,0, 0,0,-1.0002f,-2.0002f, 0,0,-1,0};
+ memcpy(regs.data()+base,camera,64);
+ memcpy(regs.data()+base+32,layout,64);
+ const auto oldTag=stereo::layoutProjection;
+ const auto oldStart=stereo::layoutProjectionStart;
+ stereo::tag_layout(base+32,regs.data()+base+32);
+ LatteDecompilerShader metadata(LatteConst::ShaderType::Vertex);
+ metadata.list_remappedUniformEntries_register={{0,16},{16,0},{32,48},{48,32},{128,64}};
+ vk::Shader shader;shader.vertex=true;shader.dec=&metadata;
+ shader.uniforms.offset_remapped=0;shader.uniforms.offset_endOfBlock=80;
+ std::vector<uint8_t> leftUniforms,rightUniforms;
+ stereo::EyeRows replayRows;
+ vk::pack_uniforms_into(regs.data(),shader,leftUniforms,1,1,-8,600,&replayRows);
+ vk::pack_uniforms_into(regs.data(),shader,rightUniforms,1,1,8,600);
+ auto replayed=leftUniforms;
+ stereo::apply_eye_rows(replayed.data(),replayRows,8,600);
+ require(replayed==rightUniforms,"second-eye replay differs from independent uniform packing");
+ float leftRow[4],rightRow[4];
+ memcpy(leftRow,leftUniforms.data()+16,16);memcpy(rightRow,rightUniforms.data()+16,16);
+ require(leftRow[3]==16 && rightRow[3]==-16,"stereo remapped world projection not applied");
+ require(memcmp(leftUniforms.data()+64,rightUniforms.data()+64,16)!=0,"stale layout tag flattened a world camera");
+ stereo::layout_draw(true);
+ vk::pack_uniforms_into(regs.data(),shader,leftUniforms,1,1,-8,600);
+ vk::pack_uniforms_into(regs.data(),shader,rightUniforms,1,1,8,600);
+ stereo::layout_draw(false);
+ require(leftUniforms==rightUniforms&&!memcmp(leftUniforms.data()+64,layout,16),"scoped layout has disparity");
+ // A camera in a raw block must also retain depth despite matching the HUD lens.
+ float block[16];memcpy(block,layout,64);block[0]=1.54546f;
+ stereo::project_uniform_block(reinterpret_cast<unsigned char*>(block),64,8,600);
+ require(block[0]==1.54546f&&block[3]!=0,"HUD lens match flattened a uniform-block camera");
+ require(!memcmp(regs.data()+base,camera,64),"stereo modified shared guest uniforms");
+ stereo::layoutProjection=oldTag;stereo::layoutProjectionStart=oldStart;
+ SurfaceDesc desc;desc.addr=0x3E000000;desc.width=64;desc.height=64;desc.pitch=64;desc.format=0x1a;
+ Surface* left=find_or_create_surface(desc,true);
+ const float nearLeft=triangle(*left,-.4f,2);
+ auto leftPixels=read_image(*left,VK_IMAGE_ASPECT_COLOR_BIT,4);
+ stereo_select_eye(1);
+ Surface* right=find_or_create_surface(desc,true);
+ require(right!=left && right->image!=left->image,"stereo surfaces alias between eyes");
+ const float nearRight=triangle(*right,.4f,2);
+ require(nearLeft>nearRight+4,"near geometry lacks stereo disparity");
+ require(read_image(*left,VK_IMAGE_ASPECT_COLOR_BIT,4)==leftPixels,"right eye overwrote left eye");
+ float zeroRight=triangle(*right,.4f,4),farRight=triangle(*right,.4f,8);
+ float hudRight=triangle(*right,.4f,1);
+ stereo_select_eye(0);
+ require(find_or_create_surface(desc,false)==left,"eye surface namespace not restored");
+ float zeroLeft=triangle(*left,-.4f,4),farLeft=triangle(*left,-.4f,8);
+ float hudLeft=triangle(*left,-.4f,1);
+ require(std::fabs(zeroLeft-zeroRight)<.01f,"convergence plane has disparity");
+ require(farRight>farLeft+2,"far geometry has wrong disparity sign");
+ require(std::fabs(hudLeft-hudRight)<.01f,"orthographic HUD has disparity");
+ // A captured photograph is canonical even when eye 1 already has a GPU
+ // image at the same guest address. Ordinary scene textures remain per-eye.
+ const auto photoMode=stereo::frame.mode;
+ stereo::frame.mode=stereo::HalfSBS;
+ transition_image(left,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+ stereo_select_eye(1);
+ require(!stereo_eye0_texture(desc),"ordinary GPU scene texture shared between eyes");
+ stereo::layoutPhotograph=true;
+ require(stereo_eye0_texture(desc)==left,"photo preview used the second camera's image");
+ require(left->eyeHeld==stereoFlushGeneration,"photo preview did not retain its source image");
+ stereo::layoutPhotograph=false;
+ require(!stereo_eye0_texture(desc),"photo sampling policy leaked into scene rendering");
+ stereo_select_eye(0);
+ stereo::frame.mode=photoMode;
+ std::vector<int> order;
+ stereo_pair([&]{order.push_back(stereoEye);},true);
+ stereo_pair([&]{order.push_back(stereoEye);},true);
+ require(order==std::vector<int>({0,1,0,1}),"stereo eye scheduling changed per-eye order");
+ left->gpuWritten=right->gpuWritten=false;
+ left->dirty=right->dirty=false;
+ left->lastCheckedFrame=right->lastCheckedFrame=R.frame;
+ const bool wasRendering=pass_state().rendering;
+ stereo_invalidate(2,desc.addr,64*64*4);
+ require(left->dirty&&right->dirty,"stereo invalidation missed an eye cache");
+ require(stereoEye==0&&pass_state().rendering==wasRendering,"CPU invalidation changed active render context");
+ SurfaceDesc atlas;atlas.addr=mem::host_alloc(6*1024*1024,256);
+ atlas.width=atlas.height=atlas.pitch=1024;atlas.slices=3;atlas.dim=5;atlas.format=5;atlas.isDepth=true;
+ auto* sun=find_or_create_surface(atlas,true);
+ transition_image(sun,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+ VkClearDepthStencilValue shadowClear{0.375f,0};
+ VkImageSubresourceRange shadowRange{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,3};
+ record::vkCmdClearDepthStencilImage(command_buffer(),sun->image,sun->layout,&shadowClear,1,&shadowRange);
+ mark_gpu_written(sun);
+ stereo_select_eye(1);
+ require(find_or_create_surface(atlas,true)==sun,"sun atlas duplicated for the second eye");
+ require(&stereo_copy_cache(atlas.addr,1024,1024,3)==&stereo_surface_cache(atlas),"shadow copy missed shared atlas");
+ auto shadowPixels=read_image(*sun,VK_IMAGE_ASPECT_DEPTH_BIT,2,0,2);
+ uint16_t shadowValue;memcpy(&shadowValue,shadowPixels.data(),2);
+ require(std::abs(int(shadowValue)-24576)<=1,"second eye cannot read shared sun depth");
+ atlas.slices=1;
+ require(find_or_create_surface(atlas,true)!=sun,"ordinary depth unexpectedly shared");
+ stereo_select_eye(0);
+ // Turning stereo off must release the second eye while retaining eye 0.
+ const auto oldFrame=stereo::frame;
+ const int oldMode=stereo::requestedMode.load();
+ stereo::frame.mode=stereo::HalfSBS;
+ for(auto* scan : {&stereoRight.scan,&stereoRight.buildingScan}) {
+  *scan=std::make_unique<Surface>();
+  (*scan)->width=(*scan)->height=16;(*scan)->format=0x1a;
+  (*scan)->fmt=format_info(0x1a,false);create_surface_image(scan->get(),false);
+ }
+ stereoRight.buildingScanDirty=true;
+ stereo_select_eye(1);
+ stereo::set_mode(stereo::Off);stereo_latch();
+ require(stereoEye==0 && find_or_create_surface(desc,false)==left,"stereo disable lost the primary eye");
+ require(!stereoRight.scan && !stereoRight.buildingScan && !stereoRight.buildingScanDirty,"stereo disable retained scan buffers");
+ stereo_select_eye(1);
+ require(R.surfaces.empty() && R.linearTargets.empty() && R.mainDepthAddr==0,"stereo disable retained second-eye surfaces");
+ stereo_select_eye(0);
+ // Re-enable twice: shared shadows survive, and the released namespace is recreated.
+ for(int cycle=0;cycle<2;++cycle) {
+  stereo::set_mode(stereo::HalfSBS);stereo_latch();
+  stereo_select_eye(1);
+  require(find_or_create_surface(desc,true)->image!=left->image,"re-enabled stereo aliases the primary eye");
+  atlas.slices=3;require(find_or_create_surface(atlas,true)==sun,"stereo toggle lost the shared shadow atlas");
+  stereo::set_mode(stereo::Off);stereo_latch();
+ }
+ stereo::frame=oldFrame;stereo::requestedMode=oldMode;
+ flush();
+ fprintf(stderr,"[renderer smoke] stereo geometry, convergence, HUD, eye isolation and toggle cleanup PASS\n");
+}
+void stereo_resize_upload_check() {
+ const auto oldFrame=stereo::frame;
+ const int oldMode=stereo::requestedMode.load();
+ const float oldScale=res_scale();
+ set_res_scale(1);set_frame_aspect(16.0f/9.0f);latch_res_scale();
+ SurfaceDesc color;color.addr=mem::host_alloc(65536,256);color.width=color.pitch=64;
+ color.height=36;color.format=0x1a;
+ SurfaceDesc depth=color;depth.addr=mem::host_alloc(65536,256);depth.format=0x11;depth.isDepth=true;
+ require(!R.tv.scan&&!R.tv.buildingScan,"stereo resize test requires unpublished TV scans");
+ const uint32_t cb=mem::host_alloc(0x9c,256);
+ memset(mem::ptr(cb),0,0x9c);
+ st32(cb,1);st32(cb+4,64);st32(cb+8,36);st32(cb+12,1);st32(cb+16,1);
+ st32(cb+20,0x1a);st32(cb+0x24,color.addr);st32(cb+0x3c,64);st32(cb+0x7c,1);
+ const uint8_t rgba[4]={17,93,201,255};
+ const uint32_t packedDepth=0x5a800000;
+ for(uint32_t i=0;i<65536;i+=4) {
+  memcpy(mem::ptr(color.addr)+i,rgba,4);memcpy(mem::ptr(depth.addr)+i,&packedDepth,4);
+ }
+ // Same guest addresses through real mode latching and target lookup: full ->
+ // half width -> half height -> full -> off, including uploads at smaller sizes.
+ for(int mode:{stereo::FullSBS,stereo::HalfSBS,stereo::TAB,stereo::FullSBS,stereo::Off}) {
+  stereo::set_mode(mode);stereo_latch();
+  const uint32_t width=mode==stereo::HalfSBS?32:64,height=mode==stereo::TAB?18:36;
+  for(int eye=0;eye<(mode==stereo::Off?1:2);++eye) {
+   stereo_select_eye(eye);
+   for(const auto& desc:{color,depth}) {
+    auto* surface=find_or_create_surface(desc,true);
+    require(surface->extent.width==width&&surface->extent.height==height,"stereo mode switch kept an old target extent");
+    surface->gpuWritten=false;surface->dirty=true;surface->lastCheckedFrame=~uint64_t{0};
+    upload_surface(surface);
+    if(!desc.isDepth) rgba_is(read_image(*surface,VK_IMAGE_ASPECT_COLOR_BIT,4),rgba,"resampled stereo guest color upload differs");
+    else {
+     const auto values=read_image(*surface,VK_IMAGE_ASPECT_DEPTH_BIT,4);
+     const auto stencil=read_image(*surface,VK_IMAGE_ASPECT_STENCIL_BIT,1);
+     for(size_t i=0;i<stencil.size();++i) {
+      float value;memcpy(&value,values.data()+i*4,4);
+      require(std::abs(value-0.5f)<0.00001f&&stencil[i]==0x5a,"resampled stereo depth/stencil upload differs");
+     }
+    }
+    mark_gpu_written(surface);
+   }
+   const float eyeColor[4]={eye?0.0f:1.0f,0,eye?1.0f:0.0f,1};
+   clear_image(*find_or_create_surface(color,true),eyeColor);
+   copy_to_scan(cb,1);
+   auto& screen=eye?stereoRight:R.tv;
+   require(screen.buildingScan&&screen.buildingScan->extent.width==width&&
+       screen.buildingScan->extent.height==height,"scan expanded an eye-sized target");
+   require(screen.buildingScanDisplayExtent.width==64&&screen.buildingScanDisplayExtent.height==36,
+       "scan lost the eye's display aspect");
+   screen.scan.swap(screen.buildingScan);
+   std::swap(screen.scanDisplayExtent,screen.buildingScanDisplayExtent);
+   screen.scanSrgb=screen.buildingScanSrgb;screen.buildingScanDirty=false;
+  }
+  stereo_select_eye(0);
+  const uint32_t packedWidth=mode==stereo::FullSBS?128:64;
+  stereo_flush(); // swap/copy-to-scan's ordered boundary precedes presentation
+  const auto packed=compose_offscreen(R.tv,packedWidth,36,false);
+  auto pixel=[&](uint32_t x,uint32_t y,int channel) { return packed[(y*packedWidth+x)*4+channel]; };
+  const uint32_t leftX=mode==stereo::TAB?32:packedWidth/4,leftY=mode==stereo::TAB?9:18;
+  const uint32_t rightX=mode==stereo::TAB?32:packedWidth*3/4,rightY=mode==stereo::TAB?27:18;
+  require(pixel(leftX,leftY,0)==255&&pixel(leftX,leftY,2)==0,"left eye placement/capture differs");
+  require(pixel(rightX,rightY,mode==stereo::Off?0:2)==255,"right eye placement/capture differs");
+ }
+ // A device that can neither blit nor draw a screen format (here depth, TPHD_VK_DEPTH_COPY=none):
+ // Half SBS eyes keep the full size, so the upload is copied, never scaled into a cleared target,
+ // and the scan keeps one eye's shape.
+ const auto oldDepthCopy=g_depthCopyOverride;
+ g_depthCopyOverride=DepthCopyOverride::Unsupported;
+ stereo::set_mode(stereo::HalfSBS);stereo_latch();
+ for(int eye=0;eye<2;++eye) {
+  stereo_select_eye(eye);
+  for(const auto& desc:{depth,color}) {
+   auto* surface=find_or_create_surface(desc,true);
+   require(surface->extent.width==64&&surface->extent.height==36,"unscalable format kept an eye-sized target");
+   surface->gpuWritten=false;surface->dirty=true;surface->lastCheckedFrame=~uint64_t{0};
+   upload_surface(surface);
+   if(!desc.isDepth) rgba_is(read_image(*surface,VK_IMAGE_ASPECT_COLOR_BIT,4),rgba,"full-size stereo color upload differs");
+   else {
+    const auto values=read_image(*surface,VK_IMAGE_ASPECT_DEPTH_BIT,4);
+    const auto stencil=read_image(*surface,VK_IMAGE_ASPECT_STENCIL_BIT,1);
+    for(size_t i=0;i<stencil.size();++i) {
+     float value;memcpy(&value,values.data()+i*4,4);
+     require(std::abs(value-0.5f)<0.00001f&&stencil[i]==0x5a,"full-size stereo depth/stencil upload was cleared");
+    }
+   }
+   mark_gpu_written(surface);
+  }
+  const float eyeColor[4]={eye?0.0f:1.0f,0,eye?1.0f:0.0f,1};
+  clear_image(*find_or_create_surface(color,true),eyeColor);
+  copy_to_scan(cb,1);
+  auto& screen=eye?stereoRight:R.tv;
+  require(screen.buildingScan&&screen.buildingScan->extent.width==64&&
+      screen.buildingScanDisplayExtent.width==64&&screen.buildingScanDisplayExtent.height==36,
+      "full-size eye scan lost its shape");
+  screen.scan.swap(screen.buildingScan);
+  std::swap(screen.scanDisplayExtent,screen.buildingScanDisplayExtent);
+  screen.scanSrgb=screen.buildingScanSrgb;screen.buildingScanDirty=false;
+ }
+ stereo_select_eye(0);
+ stereo_flush();
+ {
+  const auto packed=compose_offscreen(R.tv,64,36,false);
+  require(packed[(18*64+16)*4]==255&&packed[(18*64+16)*4+2]==0&&packed[(18*64+48)*4+2]==255,
+      "full-size Half SBS eyes placed wrong");
+ }
+ g_depthCopyOverride=oldDepthCopy;
+ stereo_reset_eye_sized_targets();
+ stereo::set_mode(stereo::Off);stereo_latch();
+ stereo_select_eye(1);
+ require(R.surfaces.empty(),"mode-switch test retained eye 1 targets after switch-off");
+ stereo_select_eye(0);
+ for(uint32_t address:{color.addr,depth.addr}) {
+  auto found=R.surfaces.find(address);
+  require(found!=R.surfaces.end(),"mode-switch test primary target missing");
+  std::erase(R.linearTargets,found->second.get());
+  if(R.mainDepthAddr==address)R.mainDepthAddr=0;
+  destroy_surface_image(found->second.get());R.surfaces.erase(found);
+ }
+ ++g_surface_epoch;
+ destroy_surface_image(R.tv.scan.get());destroy_surface_image(R.tv.buildingScan.get());
+ R.tv.scan.reset();R.tv.buildingScan.reset();R.tv.scanDisplayExtent=R.tv.buildingScanDisplayExtent={};
+ set_res_scale(oldScale);latch_res_scale();
+ stereo::set_mode(oldFrame.mode);stereo_latch();stereo::frame=oldFrame;stereo::requestedMode=oldMode;
+ flush();
+ fprintf(stderr,"[renderer smoke] 1x stereo color/depth uploads, Half SBS/TAB resizes and switch-off PASS\n");
+}
+// Issue #248: switching eyes keeps both render passes open; eye 1's held commands follow eye 0's
+// at the submission, also behind a deferred capture of the renderer's own commands.
+void stereo_stream_check() {
+ const auto oldFrame=stereo::frame;
+ const int oldMode=stereo::requestedMode.load();
+ stereo::frame.mode=stereo::HalfSBS;
+ SurfaceDesc desc;desc.addr=0x3E100000;desc.width=desc.height=desc.pitch=16;desc.format=0x1a;
+ Surface* left=find_or_create_surface(desc,true);
+ stereo_select_eye(1);
+ Surface* right=find_or_create_surface(desc,true);
+ stereo_select_eye(0);
+ auto open=[](Surface* s,float red) {
+  transition_image(s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+  VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(s,0);target.imageLayout=s->layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[0]=red;target.clearValue.color.float32[3]=1;
+  VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea={{0,0},{s->extent.width,s->extent.height}};ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
+  auto cmd=command_buffer();begin_pass(cmd,ri,[&] { return color_pass(s->fmt.pixel,s->layout); });
+  pass_state().rendering=pass_state().tracked=true;pass_state().colors={};pass_state().colors[0]=s;mark_gpu_written(s);
+ };
+ for(int captured=0;captured<2;++captured) {
+  if(captured) {
+   if(active_deferred_commands) break; // the record worker's stream: no capture to append to
+   deferred_commands().start_capture();
+  }
+  open(left,1);
+  stereo_select_eye(1);
+  require(!pass_state().rendering,"eye 1 inherited eye 0's render pass");
+  open(right,captured?.25f:.5f);
+  require(eye_deferred_commands&&eye_deferred_commands->command_count(),"eye 1 commands were not held");
+  stereo_select_eye(0);
+  require(pass_state().rendering&&pass_state().colors[0]==left,"eye switch ended eye 0's render pass");
+  stereo_select_eye(1);
+  require(pass_state().rendering&&pass_state().colors[0]==right,"eye switch ended eye 1's render pass");
+  if(captured) {
+   const size_t before=active_deferred_commands->command_count();
+   stereo_flush();
+   require(active_deferred_commands->command_count()>before,"held eye 1 commands bypassed the renderer's capture");
+  }
+  flush();
+  require(!pass_state().rendering&&!eye_deferred_commands->command_count(),"submission left eye 1's pass open");
+  stereo_select_eye(0);
+  require(!pass_state().rendering,"submission left eye 0's pass open");
+  auto l=read_image(*left,VK_IMAGE_ASPECT_COLOR_BIT,4),r=read_image(*right,VK_IMAGE_ASPECT_COLOR_BIT,4);
+  require(l[0]==255&&std::abs(int(r[0])-(captured?64:128))<=1,"held eye 1 pass rendered the wrong image");
+ }
+ stereo_select_eye(0);
+ stereo::set_mode(stereo::Off);stereo_latch();
+ auto found=R.surfaces.find(desc.addr);
+ require(found!=R.surfaces.end()&&found->second.get()==left,"stream test primary surface missing");
+ std::erase(R.linearTargets,left);
+ destroy_surface_image(left);R.surfaces.erase(found);++g_surface_epoch;
+ stereo::set_mode(oldFrame.mode);stereo_latch();
+ stereo::frame=oldFrame;stereo::requestedMode=oldMode;
+ fprintf(stderr,"[renderer smoke] stereo eye streams keep both passes open PASS\n");
+}
+// Bind a rendered base first, then a mip-chain assembled from that same base.
+// The second resolution must not invalidate the first descriptor's read layout.
+void sampled_mip_order_check(bool bindRenderedLevel = false) {
+ SurfaceDesc base;
+ base.addr=mem::host_alloc(4096,256);base.mipAddr=mem::host_alloc(4096,256);
+ base.width=base.height=base.pitch=16;base.format=0x1a;base.tileMode=1;
+ auto* target=find_or_create_surface(base,true);
+ SurfaceDesc level=base;level.addr=base.mipAddr;level.mipAddr=0;
+ level.width=level.height=level.pitch=8;
+ auto* mip=find_or_create_surface(level,true);
+ const float red[4]={1,0,0,1};clear_image(*target,red);clear_image(*mip,red);
+ std::vector<uint32_t> registers(0x10000);
+ uint32_t words[7]={1u|(1u<<3)|(1u<<8)|(15u<<19),15u|(0x1au<<26),
+     base.addr>>8,base.mipAddr>>8,(1u<<19)|(2u<<22)|(3u<<25),0,0};
+ words[5]=1;
+ std::copy(words,words+7,registers.begin()+Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS+7);
+ // unit 1's sampler filters between mips up to LOD 1: the chain is built only as far as its sampler
+ // reaches (with_mip_chain), so a sampler without mips would never assemble the rendered level 1
+ registers[Latte::REGADDR::SQ_TEX_SAMPLER_WORD0_0+3]=1u<<17;  // MIP_FILTER point
+ registers[Latte::REGADDR::SQ_TEX_SAMPLER_WORD0_0+4]=64u<<10;  // MAX_LOD 1.0
+ words[5]=0;
+ if(bindRenderedLevel){words[0]=1u|(1u<<3)|(7u<<19);words[1]=7u|(0x1au<<26);words[2]=base.mipAddr>>8;words[3]=0;}
+ std::copy(words,words+7,registers.begin()+Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS);
+ struct Layout {
+   VkDescriptorSetLayout value=VK_NULL_HANDLE;
+   ~Layout(){if(value)vkDestroyDescriptorSetLayout(R.device,value,nullptr);}
+ } textureLayout;
+ VkDescriptorSetLayoutBinding bindings[2]{};
+ for(uint32_t i=0;i<2;++i){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;}
+ VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+ info.bindingCount=2;info.pBindings=bindings;
+ vk_check(vkCreateDescriptorSetLayout(R.device,&info,nullptr,&textureLayout.value),"mip-order texture layout");
+ auto descriptors=texture_stage_smoke_bind(registers.data(),textureLayout.value,2);
+ require(target->mipChain && target->mipChain->mips==2,"mip-order fixture did not exercise generated rendered mips");
+ Image output(64,64,0x1a);
+ triangle(output.s,0,1,VK_FORMAT_UNDEFINED,false,nullptr,textureLayout.value,descriptors);
+ require(target->layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && mip->layout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,"later mip resolution invalidated an earlier sampled source layout");
+ fprintf(stderr,"[renderer smoke] production multi-texture rendered-mip ordering passed\n");
 }
 void vertex_window_check(Surface& s) {
  struct Resources {
@@ -357,7 +1007,7 @@ void vertex_window_check(Surface& s) {
   ~Resources(){if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
  } objects;
  auto module=[&](const char* glsl,bool vertex,VkShaderModule& result) {
-  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
+  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())exception_report::raise("smoke GLSL compilation: "+error);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
  };
  module("#version 450\nlayout(location=0) in vec3 position;layout(location=1) in vec4 tint;layout(location=0) out vec4 vertexColor;void main(){gl_Position=vec4(position.xy,0,1);vertexColor=gl_VertexIndex==int(position.z)?tint:vec4(0,0,1,1);}",true,objects.vs);
@@ -378,8 +1028,8 @@ void vertex_window_check(Surface& s) {
  VkPipelineColorBlendAttachmentState attachment{};attachment.colorWriteMask=0xf;
  VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};blend.attachmentCount=1;blend.pAttachments=&attachment;
  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};rendering.colorAttachmentCount=1;rendering.pColorAttachmentFormats=&s.fmt.pixel;
- VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};info.pNext=&rendering;info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;
- vk_check(vkCreateGraphicsPipelines(R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
+ VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};pipeline_targets(info,rendering);info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;
+ vk_check(stutter::create_graphics(R.frame, "smoke_pipeline", R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
  R.pipelineCacheDirty=true;
  R.pipelineCacheChangedFrame=R.frame;
  std::array<Vertex,128> data{};
@@ -421,9 +1071,9 @@ void vertex_window_check(Surface& s) {
   transition_image(&s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
   VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(&s,0);target.imageLayout=s.layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;target.clearValue.color.float32[3]=1;
   VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
-  auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
-  vkCmdBindVertexBuffers(cmd,0,1,&vertices.buffer,&vertices.offset);vkCmdBindIndexBuffer(cmd,indices.buffer,indices.offset,narrow?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
-  vkCmdDrawIndexed(cmd,wide.size(),1,0,base,0);end_encoder();mark_gpu_written(&s);flush_async();
+  auto cmd=command_buffer();begin_pass(cmd,ri,[&] { return color_pass(s.fmt.pixel,s.layout); });pass_state().rendering=true;record::vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
+  record::vkCmdBindVertexBuffers(cmd,0,1,&vertices.buffer,&vertices.offset);record::vkCmdBindIndexBuffer(cmd,indices.buffer,indices.offset,narrow?VK_INDEX_TYPE_UINT16:VK_INDEX_TYPE_UINT32);
+  record::vkCmdDrawIndexed(cmd,wide.size(),1,0,base,0);end_encoder();mark_gpu_written(&s);flush_async();
  };
  for(int test=0;test<12;++test) {
   const uint32_t first=test>=8?101:100;const int32_t base=test%3==0?-5:test%3==1?5:0;
@@ -452,7 +1102,7 @@ void dynamic_uniform_check(Surface& s) {
   ~Resources(){for(auto set:sets)if(set)vkDestroyDescriptorSetLayout(R.device,set,nullptr);if(pipeline)vkDestroyPipeline(R.device,pipeline,nullptr);if(layout)vkDestroyPipelineLayout(R.device,layout,nullptr);if(vs)vkDestroyShaderModule(R.device,vs,nullptr);if(ps)vkDestroyShaderModule(R.device,ps,nullptr);}
  } objects;
  auto module=[&](const char* glsl,bool vertex,VkShaderModule& result) {
-  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())throw std::runtime_error("smoke GLSL compilation: "+error);
+  std::string error;auto words=vk::compile_glsl(glsl,vertex,&error);if(words.empty())exception_report::raise("smoke GLSL compilation: "+error);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=words.size()*4;ci.pCode=words.data();vk_check(vkCreateShaderModule(R.device,&ci,nullptr,&result),"smoke shader module");
  };
  module("#version 450\nlayout(set=0,binding=7,std140) uniform Transform{vec4 transform;} ;layout(set=0,binding=1,std140) uniform Tint{vec4 tint;};layout(location=0) out vec4 vcolor;void main(){vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));gl_Position=vec4(p[gl_VertexIndex]*transform.xy+transform.zw,0,1);vcolor=tint;}",true,objects.vs);
@@ -478,8 +1128,8 @@ void dynamic_uniform_check(Surface& s) {
  VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};rendering.colorAttachmentCount=1;rendering.pColorAttachmentFormats=&s.fmt.pixel;
  VkDynamicState dynamicState=VK_DYNAMIC_STATE_SCISSOR;
  VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dynamic.dynamicStateCount=1;dynamic.pDynamicStates=&dynamicState;
- VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};info.pNext=&rendering;info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;info.pDynamicState=&dynamic;
- vk_check(vkCreateGraphicsPipelines(R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
+ VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};pipeline_targets(info,rendering);info.stageCount=2;info.pStages=stages;info.pVertexInputState=&vertex;info.pInputAssemblyState=&assembly;info.pViewportState=&vp;info.pRasterizationState=&raster;info.pMultisampleState=&ms;info.pColorBlendState=&blend;info.layout=objects.layout;info.pDynamicState=&dynamic;
+ vk_check(stutter::create_graphics(R.frame, "smoke_pipeline", R.device,R.pipelineCache,1,&info,nullptr,&objects.pipeline),"smoke triangle pipeline");
  R.pipelineCacheDirty=true;
  R.pipelineCacheChangedFrame=R.frame;
  // Two rounds force a pool reset between freshly allocated descriptor sets.
@@ -505,12 +1155,12 @@ void dynamic_uniform_check(Surface& s) {
   transition_image(&s,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
   VkRenderingAttachmentInfo target{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};target.imageView=layer_view(&s,0);target.imageLayout=s.layout;target.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;target.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
   VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};ri.renderArea=scissor;ri.layerCount=1;ri.colorAttachmentCount=1;ri.pColorAttachments=&target;
-  auto cmd=command_buffer();vkCmdBeginRendering(cmd,&ri);R.rendering=true;vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
+  auto cmd=command_buffer();begin_pass(cmd,ri,[&] { return color_pass(s.fmt.pixel,s.layout); });pass_state().rendering=true;record::vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.pipeline);
   for(uint32_t draw=0;draw<2;++draw) {
    // Dynamic offsets are ordered by binding within VS set0, then PS set1.
    uint32_t offsets[3]={uint32_t(tintSlices[draw].offset),uint32_t(transforms[draw].offset),uint32_t(factors[draw].offset)};
-   vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,2,sets,3,offsets);
-   VkRect2D half{{int32_t(draw*s.extent.width/2),0},{s.extent.width/2,s.extent.height}};vkCmdSetScissor(cmd,0,1,&half);vkCmdDraw(cmd,3,1,0,0);
+   record::vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,objects.layout,0,2,sets,3,offsets);
+   VkRect2D half{{int32_t(draw*s.extent.width/2),0},{s.extent.width/2,s.extent.height}};record::vkCmdSetScissor(cmd,0,1,&half);record::vkCmdDraw(cmd,3,1,0,0);
   }
   end_encoder();mark_gpu_written(&s);flush();
   require(R.submissionGeneration!=generation,"dynamic descriptor pool reset did not change generation");
@@ -521,9 +1171,277 @@ void dynamic_uniform_check(Surface& s) {
  fprintf(stderr,"[renderer smoke] dynamic UBO immutable draws, VS/PS binding order and fresh sets after pool reset passed\n");
 }
 }
+#ifdef __ANDROID__
+bool android_display_touch_event(const SDL_Event&);
+int android_display_smoke_test() {
+ try {
+  mem::init();
+  // TPHD_VK_SKIP_HIDDEN_TV's layout decision (hidden_tv.h) runs on every swap: a second display shows the TV or the
+  // GamePad picture with the TV picture on the other one, so it must never find the TV picture hidden while one is on
+  setenv("TPHD_VK_SKIP_HIDDEN_TV", "1", 0);
+  uint64_t hiddenTvFrames = 0, hiddenTvWhileDual = 0;
+  for (Screen* screen : {&R.tv, &R.drc}) {
+   screen->scan = std::make_unique<Surface>();
+   Surface& image = *screen->scan;
+   image.width = 64; image.height = 36; image.format = 0x1a;
+   image.fmt = format_info(image.format, false);
+   create_surface_image(&image, false);
+  }
+  auto start = std::chrono::steady_clock::now();
+  auto report = start;
+  uint64_t touchEventsSeen = 0, touchEventsHandled = 0;
+  SDL_SetHint("TPHD_DISPLAY_SMOKE_INPUT_TRACE", "1");
+  std::chrono::steady_clock::time_point lastPrimary;
+  uint64_t lastPrimaryCount=R.tv.presented.load(),timingEpoch=0;
+  auto timingStarted=start;
+  std::vector<double> primaryIntervals,swapCosts;
+  auto summary=[](std::vector<double> values) {
+    std::array<double,4> result{};
+    if(values.empty())return result;
+    std::sort(values.begin(),values.end());
+    for(size_t i=0;i<3;++i) {
+      const double quantiles[]={.50,.95,.99};
+      result[i]=values[size_t(std::ceil(quantiles[i]*values.size()))-1];
+    }
+    result[3]=values.back();return result;
+  };
+  const char* internal = SDL_GetAndroidInternalStoragePath();
+  require(internal != nullptr, "internal app storage is unavailable");
+  std::filesystem::path metrics = std::filesystem::path(internal) / "display-smoke.json";
+  const std::string temporary = metrics.string() + ".tmp";
+  // Full lifecycle/fold probes can exceed two minutes on a freshly booted
+  // emulator. The runner still enforces per-transition and frame-time gates.
+  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(240)) {
+   SDL_Event event;
+   while (SDL_PollEvent(&event)) {
+    if (event.type == SDL_EVENT_QUIT) return 0;
+    const bool touchHandled = android_display_touch_event(event);
+    if (event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_MOTION ||
+        event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_CANCELED) {
+     ++touchEventsSeen;
+     if (touchHandled) ++touchEventsHandled;
+     LOG("[display smoke input] type=%u finger=%lld window=%u primary=%u x=%f y=%f handled=%d dual=%d swapped=%d",
+         unsigned(event.type), (long long)event.tfinger.fingerID, event.tfinger.windowID,
+         SDL_GetWindowID(R.tv.window), event.tfinger.x, event.tfinger.y, int(touchHandled),
+         int(gfx::g_has_drc_window), int(dual_display::active_swap.load()));
+    }
+    if (!touchHandled) input::handle_event(event);
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST)
+     LOG("[display smoke input] focus type=%u window=%u", unsigned(event.type), event.window.windowID);
+    if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED &&
+        event.window.windowID == SDL_GetWindowID(R.tv.window)) {
+     R.tv.width = event.window.data1; R.tv.height = event.window.data2;
+     R.tv.resize = true;
+    }
+    if (event.type == SDL_EVENT_WINDOW_RESTORED || event.type == SDL_EVENT_WINDOW_SHOWN)
+     R.tv.visible = true;
+    if (event.type == SDL_EVENT_WINDOW_MINIMIZED) R.tv.visible = false;
+   }
+   hostui::run_posted();
+   input::update();
+   const auto commandPath = std::filesystem::path(internal) / "display-smoke-command";
+   if (std::ifstream command{commandPath}; command) {
+    std::string value;
+    command >> value;
+    if (value == "overlay1") overlay::set_open(true);
+    if (value == "overlay0") overlay::set_open(false);
+    if (value == "faceauto" || value == "faceposition") {
+      auto mapping=input_map::current();
+      if(value=="faceauto") input_map::set_face_auto(mapping,true);
+      else input_map::apply_face_layout(mapping,input_map::FaceLayout::kPosition);
+      input_map::set_current(mapping,false);
+    }
+    if (value == "touchauto") { gfx::g_touch_buttons = 0; hostui::set("touchButtons", "0"); }
+    if (value == "touchshow") { gfx::g_touch_buttons = 1; hostui::set("touchButtons", "1"); }
+    if (value == "touchhide") { gfx::g_touch_buttons = 2; hostui::set("touchButtons", "2"); }
+    if (value == "show_drc") hostui::show_drc(true);
+    if (value == "hide_drc") hostui::show_drc(false);
+    if (value == "swap1") hostui::set_displays_swapped(true);
+    if (value == "swap0") hostui::set_displays_swapped(false);
+    if (value == "filter0") hostui::set_scale_filter(0);
+    if (value == "filter1") hostui::set_scale_filter(1);
+    if (value == "filter2") hostui::set_scale_filter(2);
+    if (value == "retirement1") R.secondaryRetirementHeld=true;
+    if (value == "retirement0") R.secondaryRetirementHeld=false;
+    if (value == "worker1") R.secondaryPresentHeld=true;
+    if (value == "worker0") R.secondaryPresentHeld=false;
+    if (value == "lose_acquire") R.secondaryInjectAcquireLoss=true;
+    if (value == "lose_present") R.secondaryInjectPresentLoss=true;
+    if (value == "external_memory_capabilities") {
+      try { android_external_memory_capabilities(); LOG("[vulkan] external memory capability probe passed"); }
+      catch(const std::exception& error) { LOG("[vulkan] external memory capability probe failed: %s",error.what()); }
+    }
+    if (value == "shared_image_general_probe") {
+      try { android_shared_image_smoke(true); LOG("[vulkan] two-device shared image general shader probe passed"); }
+      catch(const std::exception& error) { LOG("[vulkan] two-device shared image general shader probe failed: %s",error.what()); }
+    }
+    if (value == "shared_image_probe") {
+      try { android_shared_image_smoke(); LOG("[vulkan] two-device shared image shader probe passed"); }
+      catch(const std::exception& error) { LOG("[vulkan] two-device shared image shader probe failed: %s",error.what()); }
+    }
+    if (value == "lose_query") { R.secondaryInjectQueryLoss=true;R.drc.resize=true; }
+    if (value == "lose_primary_query") { R.primaryInjectQueryLoss=true; R.tv.resize=true; }
+    if (value == "acquire1") R.secondaryAcquireHeld=true;
+    if (value == "acquire0") R.secondaryAcquireHeld=false;
+    if (value == "timestamps0") R.gpuTimestampsEnabled=false;
+    if (value == "resize_primary") R.tv.resize=true;
+    if (value.size()==5 && value.starts_with("mode") && value[4]>='0' && value[4]<'0'+gfx::kDrcModeCount) {
+      // a layout under test, not the player switching the second screen off (#222)
+      const bool secondOff=gfx::g_second_screen_off;
+      hostui::set_drc_mode(value[4]-'0');
+      gfx::g_second_screen_off=secondOff;
+      hostui::save_pip_position();  // saves the display options again, with the player's choice
+    }
+    // the player choosing a mode in Settings: Off releases a connected second screen (#222)
+    if (value.size()==12 && value.starts_with("choose_mode") && value[11]>='0' && value[11]<'0'+gfx::kDrcModeCount)
+      hostui::set_drc_mode(value[11]-'0');
+    if (value == "secondary_profile1") R.secondaryProfile=true;
+    if (value == "secondary_profile0") R.secondaryProfile=false;
+    if (value == "timing_reset") {
+      primaryIntervals.clear();swapCosts.clear();lastPrimary={};
+      lastPrimaryCount=R.tv.presented.load();++timingEpoch;timingStarted=std::chrono::steady_clock::now();
+    }
+    std::filesystem::remove(commandPath);
+    if(value=="exit_smoke")break;
+   }
+   // Authored moving color patterns: red TV, blue GamePad. No guest assets.
+   float pulse = .5f + float(R.frame % 60) / 120.0f;
+   const float tv[4] = {pulse, 0, 0, 1}, drc[4] = {0, 0, pulse, 1};
+   clear_image(*R.tv.scan, tv); clear_image(*R.drc.scan, drc);
+   const auto swapStarted=std::chrono::steady_clock::now();
+   swap();
+   if (hidden_tv::on() && !hidden_tv::shown_last()) {
+    ++hiddenTvFrames;
+    if (gfx::g_has_drc_window && ++hiddenTvWhileDual <= 5)
+     LOG("[hidden tv] smoke: TV picture found hidden while a second display is on (frame %llu, swapped %d, mode %d)",
+         (unsigned long long)R.frame, int(dual_display::active_swap.load()), int(gfx::g_mode));
+   }
+   auto now = std::chrono::steady_clock::now();
+   if(R.tv.presented.load()!=lastPrimaryCount) {
+    if(lastPrimary!=std::chrono::steady_clock::time_point{})
+      primaryIntervals.push_back(std::chrono::duration<double,std::milli>(now-lastPrimary).count());
+    swapCosts.push_back(std::chrono::duration<double,std::milli>(now-swapStarted).count());
+    lastPrimary=now;lastPrimaryCount=R.tv.presented.load();
+   }
+   if (now - report >= std::chrono::milliseconds(100)) {
+    input::PadState pad = input::read();
+    const auto intervals=summary(primaryIntervals),costs=summary(swapCosts);
+    const SDL_DisplayMode* mode=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(R.tv.window));
+    std::ofstream out(temporary, std::ios::trunc);
+    out << "{\"secondary_stage_cpu\":[";
+    for(size_t i=0;i<R.secondaryStageNs.size();++i) {
+      if(i)out << ',';
+      out << "{\"stage\":\"" << secondaryStageNames[i] << "\",\"ns\":" << R.secondaryStageNs[i].load() << ",\"calls\":" << R.secondaryStageCalls[i].load() << '}';
+    }
+    out << "]";
+    out << ",\"pad_family\":" << int(input_map::pad_family())
+        << ",\"settings_open\":" << (overlay::is_open() ? "true" : "false")
+        << ",\"touch_buttons\":" << (gfx::touch_buttons_visible() ? "true" : "false")
+        << ",\"pad_buttons\":" << pad.buttons
+        << ",\"primary_presented\":" << R.tv.presented.load()
+        << ",\"primary_surface_losses\":" << R.primarySurfaceLosses.load()
+        << ",\"primary_swapchains\":" << R.tv.swapchainGeneration
+        << ",\"secondary_presented\":" << R.drc.presented.load()
+        << ",\"timing_epoch\":" << timingEpoch
+        << ",\"timing_duration_ms\":" << std::chrono::duration<double,std::milli>(now-timingStarted).count()
+        << ",\"primary_interval_samples\":" << primaryIntervals.size()
+        << ",\"primary_intervals_ms\":{\"p50\":" << intervals[0] << ",\"p95\":" << intervals[1]
+        << ",\"p99\":" << intervals[2] << ",\"max\":" << intervals[3] << "}"
+        << ",\"swap_cpu_ms\":{\"p50\":" << costs[0] << ",\"p95\":" << costs[1]
+        << ",\"p99\":" << costs[2] << ",\"max\":" << costs[3] << "}"
+        << ",\"gpu_timestamps_enabled\":" << (R.gpuTimestampsEnabled ? "true" : "false")
+        << ",\"gpu_submission_intervals_ns\":" << R.gpuTimestampLifetimeStats.intervalNs
+        << ",\"gpu_submission_samples\":" << R.gpuTimestampLifetimeStats.submissions
+        << ",\"drc_mode\":" << gfx::g_mode
+        << ",\"primary_present_mode\":" << R.tv.presentMode
+        << ",\"secondary_present_mode\":" << R.drc.presentMode
+        << ",\"primary_refresh_hz\":" << (mode ? mode->refresh_rate : 0)
+        << ",\"secondary_width\":" << R.drc.width.load() << ",\"secondary_height\":" << R.drc.height.load()
+        << ",\"secondary_fence_retirement\":" << (R.secondaryPresentFences ? "true" : "false")
+        << ",\"primary_requested_queues\":" << R.primaryRequestedQueues
+        << ",\"secondary_device_swapchains\":" << R.secondaryDeviceSwapchains.load()
+        << ",\"secondary_shared_snapshots\":" << R.secondarySharedSnapshots.load()
+        << ",\"secondary_local_queue_waits\":" << R.secondaryLocalQueueWaits.load()
+        << ",\"secondary_shared_general\":" << (R.secondaryIsolated && getenv("TPHD_VK_SHARED_GENERAL") && !strcmp(getenv("TPHD_VK_SHARED_GENERAL"),"1") ? "true" : "false")
+        << ",\"secondary_isolated_device\":" << (R.secondaryIsolated ? "true" : "false")
+        << ",\"secondary_present_worker\":" << (R.secondaryQueue ? "true" : "false")
+        << ",\"primary_queue_family\":" << R.queueFamily
+        << ",\"secondary_queue_family\":" << R.secondaryQueueFamily
+        << ",\"secondary_present_held\":" << (R.secondaryPresentHeld.load() ? "true" : "false")
+        << ",\"secondary_present_pending\":" << (R.secondaryPresentPending ? "true" : "false")
+        << ",\"secondary_acquire_waiting\":" << (R.secondaryAcquireWaiting.load() ? "true" : "false")
+        << ",\"secondary_acquire_held\":" << (R.secondaryAcquireHeld.load() ? "true" : "false")
+        << ",\"secondary_acquire_pending\":" << (R.secondaryAcquirePending ? "true" : "false")
+        << ",\"secondary_surface_losses\":" << R.secondarySurfaceLosses.load()
+        << ",\"secondary_present_skipped\":" << R.secondaryPresentSkipped.load()
+        << ",\"secondary_retirement_held\":" << (R.secondaryRetirementHeld ? "true" : "false")
+        << ",\"secondary_idle_waits\":" << R.secondaryIdleWaits.load()
+        << ",\"secondary_retired\":" << R.secondaryRetired.load()
+        << ",\"secondary_retirement_pending\":" << R.secondaryRetirementPending.load()
+        << ",\"second_available\":" << (gfx::g_second_display_available ? "true" : "false")
+        << ",\"second_off\":" << (gfx::drc_screen_off() ? "true" : "false")
+        << ",\"dual\":" << (gfx::g_has_drc_window ? "true" : "false")
+        << ",\"hidden_tv_frames\":" << hiddenTvFrames << ",\"hidden_tv_while_dual\":" << hiddenTvWhileDual
+        << ",\"swap_requested\":" << (dual_display::requested_swap ? "true" : "false")
+        << ",\"swap_active\":" << (dual_display::active_swap ? "true" : "false")
+        << ",\"scale_filter\":" << hostui::scale_filter()
+        << ",\"primary_width\":" << R.tv.width.load() << ",\"primary_height\":" << R.tv.height.load()
+        << ",\"touch_events_seen\":" << touchEventsSeen
+        << ",\"touch_events_handled\":" << touchEventsHandled
+        << ",\"touch\":" << (pad.touch ? "true" : "false")
+        << ",\"tx\":" << pad.tx << ",\"ty\":" << pad.ty << "}\n";
+    out.close();
+    require(bool(out), "cannot write display smoke metrics");
+    std::filesystem::rename(temporary, metrics);
+    report = now;
+   }
+   SDL_Delay(16);
+  }
+  wait_idle();
+  LOG("[display smoke] completed synthetic display session");
+  return 0;
+ } catch (const std::exception& error) {
+  LOG("[display smoke] FAIL: %s", error.what());
+  return 1;
+ }
+}
+#endif
+
 int renderer_smoke_test() {
  try {
-  mem::init();upload_arena_check();asynchronous_submission_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
+  // Test-only calibration: CI requires the layer to report this intentional WAW.
+  if(std::getenv("TPHD_VK_SYNC_NEGATIVE_CONTROL")) {
+   Buffer b=create_buffer(16,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   auto cmd=command_buffer();
+   auto fill=reinterpret_cast<PFN_vkCmdFillBuffer>(vkGetDeviceProcAddr(R.device,"vkCmdFillBuffer"));
+   require(fill!=nullptr,"sync negative control needs vkCmdFillBuffer");
+   fill(cmd,b.buffer,0,16,0);
+   fill(cmd,b.buffer,0,16,1);
+   flush();defer_buffer(b);
+   LOG("[renderer smoke] sync negative control submitted two unordered writes");
+   command_buffer();flush();return 0;
+  }
+  mem::init();
+  if(std::getenv("TPHD_VK_MIP_ORDER_SMOKE")) {
+   set_res_scale(1);latch_res_scale();sampled_mip_order_check();sampled_mip_order_check(true);
+   LOG("[renderer smoke] PASS: production rendered-mip texture ordering");return 0;
+  }
+  {
+   Image target(32,32,0x1a);
+   for(auto format:{VK_FORMAT_R8G8B8_UINT,VK_FORMAT_R16G16B16_UINT,VK_FORMAT_R32G32B32_UINT}) {
+    require((format_properties(vk::split_vertex_format(format)).bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
+        (format_properties(vk::vertex_tail_format(format)).bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT),
+        "RGB fallback format unsupported");
+    std::vector<uint8_t> native,fallback;
+    triangle(target.s,0,1,format,true,&fallback);
+    if(format_properties(format).bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) {
+     triangle(target.s,0,1,format,false,&native);
+     require(native==fallback,"native and fallback RGB images differ");
+     fprintf(stderr,"[renderer smoke] %s native/fallback exact image parity passed\n",vk::vertex_format_name(format));
+    } else fprintf(stderr,"[renderer smoke] %s fallback readback passed; native unsupported\n",vk::vertex_format_name(format));
+   }
+  }
+  bc_decode_smoke();bc_surface_check();texture_path_check();upload_arena_check();asynchronous_submission_check();renderpass_retirement_check();buffer_cache_check();set_res_scale(1);latch_res_scale();
   {
    Image upload(16,16,0x1a,false,2,2);
    upload.s.addr=mem::host_alloc(65536,256);upload.s.mipAddr=mem::host_alloc(65536,256);
@@ -574,6 +1492,26 @@ int renderer_smoke_test() {
     mark_gpu_written(target);
     require(find_or_create_surface(t,false)==target,"sampling after the render did not find the render target");
     fprintf(stderr,"[renderer smoke] render target after a mipmapped sampled texture passed\n");
+    // Bloom renders level 1 separately, then binds the base descriptor with LOD clamped to 1.
+    // Distinct GPU colours prove that this reads the rendered mip rather than the base image.
+    SurfaceDesc mip=rt;mip.addr=t.mipAddr;mip.width=8;mip.height=8;mip.pitch=8;
+    auto* mipTarget=find_or_create_surface(mip,true);
+    const float baseColor[4]={0,0,1,1},mipColor[4]={0,1,0,1};
+    clear_image(*target,baseColor);clear_image(*mipTarget,mipColor);
+    uint32_t words[7]={1u|(1u<<3)|(1u<<8)|(15u<<19),15u|(0x1au<<26),
+        t.addr>>8,t.mipAddr>>8,(1u<<19)|(2u<<22)|(3u<<25),1,0};
+    auto* sampledMip=sampled_texture(words,false);
+    require(sampledMip!=target && sampledMip->mips==2,"GPU-rendered mip chain was not assembled");
+    const uint8_t mipBytes[4]={0,255,0,255};
+    rgba_is(read_image(*sampledMip,VK_IMAGE_ASPECT_COLOR_BIT,4,1),mipBytes,
+        "fixed-LOD rendered mip readback differs");
+    const uint8_t baseBytes[4]={0,0,255,255};
+    rgba_is(read_image(*sampledMip,VK_IMAGE_ASPECT_COLOR_BIT,4),baseBytes,"mip chain changed the base image");
+    const float changedColor[4]={1,0,0,1};const uint8_t changedBytes[4]={255,0,0,255};
+    clear_image(*mipTarget,changedColor);
+    auto* rebuilt=sampled_texture(words,false);
+    rgba_is(read_image(*rebuilt,VK_IMAGE_ASPECT_COLOR_BIT,4,1),changedBytes,"mip-only write did not rebuild the sampled chain");
+    fprintf(stderr,"[renderer smoke] GPU-rendered mip chain/base preservation/mip-only refresh passed\n");
    }
    {
     // A texel changed in place, unannounced, between the 256 words the former sampled check read
@@ -609,12 +1547,42 @@ int renderer_smoke_test() {
    auto depths=read_image(depth.s,VK_IMAGE_ASPECT_DEPTH_BIT,4);auto stencils=read_image(depth.s,VK_IMAGE_ASPECT_STENCIL_BIT,1);
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(std::abs(value-0.5f)<0.00001f&&stencils[i]==0x5a,"depth/stencil guest upload differs");}
    transition_image(&depth.s,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-   VkClearDepthStencilValue dv{0.25f,0xa5};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,1,0,1};vkCmdClearDepthStencilImage(command_buffer(),depth.s.image,depth.s.layout,&dv,1,&range);
+   VkClearDepthStencilValue dv{0.25f,0xa5};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,0,1,0,1};record::vkCmdClearDepthStencilImage(command_buffer(),depth.s.image,depth.s.layout,&dv,1,&range);
    depths=read_image(depth.s,VK_IMAGE_ASPECT_DEPTH_BIT,4);stencils=read_image(depth.s,VK_IMAGE_ASPECT_STENCIL_BIT,1);
    for(size_t i=0;i<stencils.size();++i){float value;memcpy(&value,depths.data()+i*4,4);require(value==0.25f&&stencils[i]==0xa5,"depth/stencil clear differs");}
    fprintf(stderr,"[renderer smoke] depth/stencil upload and clear passed\n");
    depth_copy_check();
-   volume_target_check();
+   colour_comparison_check();
+   {
+    // the peek checks read the answers as soon as each frame's fence retires (mode 0); the default
+    // (answers two game steps later, written at the game's swap) has no swaps here
+    ::gfx::depth_peek::force_mode_for_test(0);
+    struct RestorePeekMode { ~RestorePeekMode() { ::gfx::depth_peek::force_mode_for_test(-1); } } restorePeekMode;
+    auto peek=std::make_unique<Surface>();
+    peek->width=1280;peek->height=720;peek->pitch=1280;peek->format=0x11;peek->isDepth=true;peek->fmt=format_info(0x11,true);
+    peek->addr=mem::host_alloc(256,256);create_surface_image(peek.get(),true,VkExtent3D{16,16,1});
+    auto* surface=peek.get();auto entry=R.surfaces.emplace(peek->addr,std::move(peek));++g_surface_set_gen;
+    uint32_t previousDepth=R.mainDepthAddr;R.mainDepthAddr=surface->addr;
+    uint32_t result=mem::host_alloc(256,256);uint32_t cells[]={320,240,result,0,0,result+4};
+    for(float z:{0.25f,1.0f}) {
+     transition_image(surface,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+     VkClearDepthStencilValue value{z,0};record::vkCmdClearDepthStencilImage(command_buffer(),surface->image,surface->layout,&value,1,&range);
+     peek_z(cells,6);flush();uint32_t expected=z==1.0f?0xFFFFFFu:0x3FFFFFu;
+     require(ld32(result)==expected&&ld32(result+4)==expected,"GPU depth peek differs");
+    }
+    // A drain retires the newest fence first; an older answer must not replace it.
+    for(float z:{0.25f,1.0f}) {
+     transition_image(surface,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+     VkClearDepthStencilValue value{z,0};record::vkCmdClearDepthStencilImage(command_buffer(),surface->image,surface->layout,&value,1,&range);
+     peek_z(cells,6);flush_async();
+    }
+    flush();require(ld32(result)==0xFFFFFFu&&ld32(result+4)==0xFFFFFFu,"older GPU depth answer replaced newer answer");
+    R.mainDepthAddr=previousDepth;destroy_surface_image(surface);R.surfaces.erase(entry);++g_surface_set_gen;
+    fprintf(stderr,"[renderer smoke] asynchronous GPU depth peeks passed\n");
+   }
+   stereo_stream_check();
+   stereo_resize_upload_check();
+   stereo_geometry_check();
    Image rendered(64,64,0x1a);dynamic_uniform_check(rendered.s);vertex_window_check(rendered.s);triangle(rendered.s);
    if(R.tv.scan)destroy_surface_image(R.tv.scan.get());R.tv.scan=std::make_unique<Surface>();auto& scan=*R.tv.scan;scan.width=64;scan.height=64;scan.format=0x1a;scan.fmt=format_info(scan.format,false);create_surface_image(&scan,false);resample(&rendered.s,&scan,1);mark_gpu_written(&scan);
    auto capturePath=std::filesystem::temp_directory_path()/("tphd-vulkan-smoke-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".png");
@@ -634,12 +1602,58 @@ int renderer_smoke_test() {
    std::vector<uint8_t> decoded((64*4+1)*64);uLongf decodedSize=decoded.size();require(header&&uncompress(decoded.data(),&decodedSize,compressed.data(),compressed.size())==Z_OK&&decodedSize==decoded.size(),"PNG capture decompression differs");
    size_t pngCenter=32*(64*4+1)+1+32*4;require(decoded[pngCenter]==255&&decoded[pngCenter+1]==0&&decoded[pngCenter+2]==0,"PNG capture triangle center differs");
    fprintf(stderr,"[renderer smoke] queued GPU PNG capture passed: %s\n",capturePath.string().c_str());
-   require(R.tv.swapchain!=VK_NULL_HANDLE,"smoke presentation did not create a swapchain");fprintf(stderr,"[renderer smoke] scan-buffer swapchain presentation passed\n");
+   require(R.tv.swapchain!=VK_NULL_HANDLE,"smoke presentation did not create a swapchain");LOG("[renderer smoke] scan-buffer swapchain presentation and PNG readback passed");
+   volume_target_check();
+   bloom_chain_size_check();
+   light_target_size_check();
+   completed_scan_retention_check();
   }
   // Ensure deferred objects left by readback and stack-owned images are actually reclaimed.
   command_buffer();flush();require(R.garbageBuffers.empty()&&R.garbageImages.empty()&&R.garbageCacheRegions.empty(),"deferred Vulkan resources were not reclaimed");
+  // Exercise the actual timestamp command sites, not just the demand predicate.
+  if (!getenv("TPHD_VK_GPU_TIMESTAMPS") && !getenv("TPHD_VK_GPU_PASS_TIMESTAMPS")) {
+    perf::set_demand(false, false);
+    auto before = perf::counters();
+    command_buffer(); flush();
+    require(perf::counters().timestamp_writes == before.timestamp_writes, "hidden overlay wrote timestamps");
+    // Queue families with zero timestamp bits must silently keep the GPU reading unavailable.
+    auto validBits = R.gpuTimestampValidBits;
+    R.gpuTimestampValidBits = 0;
+    perf::set_demand(true, false);
+    command_buffer(); flush();
+    require(perf::counters().timestamp_writes == before.timestamp_writes, "unsupported queue wrote timestamps");
+    perf::set_demand(false, false);
+    R.gpuTimestampValidBits = validBits;
+    perf::set_demand(true, false);
+    command_buffer(); flush();
+    auto measured = perf::counters();
+    if (R.gpuTimestampValidBits && R.properties.limits.timestampPeriod > 0)
+      require(measured.timestamp_writes == before.timestamp_writes + 2, "visible overlay did not write timestamp pair");
+    require(measured.query_reads == before.query_reads, "overlay read timestamps in the recorded frame");
+    ++R.frame; command_buffer(); flush();
+    measured = perf::counters();
+    if (measured.query_reads > before.query_reads)
+      require(measured.minimum_query_age >= 1, "overlay read timestamps without a frame of delay");
+    perf::set_demand(false, false);
+    command_buffer(); flush();
+    require(perf::counters().timestamp_writes == measured.timestamp_writes, "hiding overlay kept writing timestamps");
+    require(perf::counters().query_reads == measured.query_reads, "hidden overlay polled query results");
+    LOG("[renderer smoke] overlay timestamp writes: hidden 0, on %llu, hidden again 0",
+        (unsigned long long)(measured.timestamp_writes - before.timestamp_writes));
+  }
+  test_hdr_presentation();
+  if (std::getenv("TPHD_TEST_CACHE_BACKGROUND")) {
+    // Synthetic durability test: let the caller kill this process after the
+    // background checkpoint reaches disk, bypassing orderly shutdown entirely.
+    gx2::request_background_vulkan_cache_checkpoint();
+    LOG("[renderer smoke] waiting for kill after background cache request");
+    for (;;) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
   save_pipeline_cache();
-  fprintf(stderr,"[renderer smoke] PASS: actual device upload/clear/blit/depth/triangle/present\n");return 0;
- }catch(const std::exception& e){fprintf(stderr,"[renderer smoke] FAIL: %s\n",e.what());try {command_buffer();flush();}catch(...){}return 1;}
+  wait_idle();
+  stop_record_worker();
+  reset_pass_caches();
+  LOG("[renderer smoke] PASS: actual device upload/clear/blit/depth/triangle/present");return 0;
+ }catch(const std::exception& e){LOG("[renderer smoke] FAIL: %s",e.what());try {command_buffer();flush();}catch(...){}try {stop_record_worker();}catch(...){}return 1;}
 }
 } // namespace gfxvk

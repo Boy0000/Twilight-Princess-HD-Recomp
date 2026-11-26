@@ -39,3 +39,7 @@ headstart.bin
 *.tsv
 # local coordination board
 /task.md
+
+# Release template is fetched from the pinned private repository.
+/tools/shadercache/template.bin
+

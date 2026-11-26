@@ -31,6 +31,9 @@
 #include "mods/photo.h"
 #include "runtime.h"
 #include "savestate.h"
+#ifdef TPHD_VK_SMOOTH
+#include "gfx/vulkan/smooth_defaults.h"
+#endif
 
 namespace interp {
 
@@ -75,21 +78,59 @@ float paced_drawn_share() { return -1; }
 // the display: refresh rate of the TV window's screen (0 = unknown; TPHD_DISPLAY_HZ=n overrides)
 static const int g_env_hz = getenv("TPHD_DISPLAY_HZ") ? atoi(getenv("TPHD_DISPLAY_HZ")) : -1;
 static std::atomic<int> g_display_hz{0};
+static std::atomic<int> g_hz_lo{0}, g_hz_hi{0}, g_requested_hz{-1};
 int display_hz() { return g_env_hz >= 0 ? g_env_hz : g_display_hz.load(std::memory_order_relaxed); }
 void set_display_hz(int hz) {
     if (hz < 0) hz = 0;
     if (g_display_hz.exchange(hz) != hz) LOG("[interp] display refresh rate %d Hz", hz);
+    if (hz > 0) {
+        if (!g_hz_lo || hz < g_hz_lo) g_hz_lo = hz;
+        if (hz > g_hz_hi) g_hz_hi = hz;
+    }
 }
 void set_present_vsync(bool) {}
+bool display_hz_overridden() { return g_env_hz >= 0; }
+void display_hz_seen(int* lo, int* hi) { *lo = g_hz_lo.load(), *hi = g_hz_hi.load(); }
+void reset_display_hz_seen() { g_hz_lo = g_hz_hi = display_hz(); }
+void set_requested_display_hz(int hz) { g_requested_hz = hz; }
+int requested_display_hz() { return g_requested_hz.load(); }
+void load_paced_interpolation_at(int, bool) {}
 
 // gx2_core.cpp's virtual vsync: N+1 presents per step. At 60 fps the game's interval (2 vsyncs) is halved; at
 // 120/240 fps the virtual vsync also ticks 2/4 times per vsync.
 uint32_t effective_swap_interval(uint32_t game) { return g_on ? (game > 1 ? game / 2 : 1) : game; }
-int vsync_rate() { return g_on ? frames_per_step() / 2 : 1; }
+uint32_t vsync_granule_ticks() { return g_on ? uint32_t(8 / std::max(2, frames_per_step())) : 4; }
+uint64_t step_ticks(uint32_t game) { return uint64_t(frames_per_step()) * effective_swap_interval(game) * vsync_granule_ticks(); }
+bool paced_step_schedule() { return false; }
+
+static const char* const g_env_even = getenv("TPHD_INTERP_EVEN_PACING");
+bool even_pacing() {
+#ifdef TPHD_VK_SMOOTH
+    static const bool on = g_env_even ? atoi(g_env_even) != 0 : gfxvk::smooth_defaults::even_pacing();
+#else
+    static const bool on = g_env_even && atoi(g_env_even) != 0;
+#endif
+    return on;
+}
+// two 59.94 Hz vsyncs per logic step, split evenly over the frames of the step
+int64_t frame_interval_ns() {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("[interp] even frame pacing %s (%s)", even_pacing() ? "on" : "off",
+            g_env_even ? "TPHD_INTERP_EVEN_PACING" : "default on this platform");
+    }
+    if (!even_pacing() || !g_on || frames_per_step() < 2) return 0;
+    return 2 * 16'683'333LL / frames_per_step();
+}
+bool dump_pass_take(int, uint64_t*) { return false; }
+void dump_pass_copy(uint32_t, uint32_t) {}
+bool drawn_eye(float*) { return false; }
 
 // logic steps so far (test scenarios and profiles run on game time): one per logic pass's swap
 static std::atomic<uint64_t> g_steps{0};
 uint64_t logic_steps() { return g_steps.load(std::memory_order_relaxed); }
+uint64_t executed_steps() { return g_steps.load(std::memory_order_relaxed); }
 void step_done() {  // GX2SwapScanBuffers, game thread
     if (!g_hold) mods::packages::frame(++g_steps);
 }

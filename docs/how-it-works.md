@@ -32,6 +32,10 @@ function (`build/gen/code_*.c`):
   `musttail`. Indirect branches go through a dispatch table indexed by guest address.
 - **Memory.** Guest address `ea` lives at `0x200000000000 + ea` on the host. Loads and stores are
   plain memory accesses plus a byte swap (the Wii U is big-endian).
+- **One set of hooks for every regional build.** Functions are named by their address in the USA
+  build, which is the canonical id; translating another regional build shifts the hooks' and the
+  runtime's addresses through that build's map, so the generated symbols stay the same
+  ([builds.md](builds.md)).
 - **Exact semantics where it matters.**
   - Paired-single math, the GQR quantization registers, and Espresso's `fres`/`frsqrte` tables.
   - Single-precision rounding, with FMA contraction disabled.
@@ -88,7 +92,11 @@ packets, rebuilds GPU register state, and translates draws to a host graphics AP
    - renders into Metal textures, including texture-array targets for shadow cascades.
 3. Shaders (Latte microcode) are translated to Metal Shading Language with Cemu's decompiler. Every
    translated shader and pipeline is recorded in `~/Library/Caches/tphd/shaders.bin`; later launches
-   replay it at startup, compiling in the background and on first use.
+   replay it at startup, compiling in the background and on first use. The file starts with a version
+   header (cache schema, record versions, macOS version and GPU): records of another version are
+   dropped, a newer release's file is left alone, and repeated rows and pipeline recipes whose shaders
+   are gone are left out when the file is rewritten at the next start (`TPHD_SHADER_CACHE_VERSIONING=0`:
+   the unversioned file as before).
 4. Presentation models the display: 60 Hz vsync, the game's swap interval (30 fps), and an sRGB TV
    buffer. The TV and GamePad screens are separate windows.
 

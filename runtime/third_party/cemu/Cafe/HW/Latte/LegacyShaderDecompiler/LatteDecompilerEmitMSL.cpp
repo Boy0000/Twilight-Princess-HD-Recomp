@@ -643,11 +643,27 @@ static void _emitUniformAccessCode(LatteDecompilerShaderContext* shaderContext, 
 	}
 	else if( shaderContext->shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CFILE )
 	{
-		// uniform registers are accessed with unpredictable (dynamic) offset
+		// uniform registers are accessed with unpredictable (dynamic) offset. A relative index outside the declared
+		// registers (cfileSize, LatteDecompilerEmitMSLHeader.hpp) reads zero: Metal does not bound the read, and an
+		// older Apple GPU (A12Z) takes a page fault on what lies past the buffer, which stops all rendering (an index
+		// computed from vertex data on a menu change).
+		// The read itself is clamped into the buffer (a conditional read may still be made before the condition).
 		_emitTypeConversionPrefixMSL(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, requiredType);
-		src->add("supportBuffer.uniformRegister[");
-		_emitUniformAccessIndexCode(shaderContext, aluInstruction, operandIndex);
-		src->add("]");
+		if (aluInstruction->sourceOperand[operandIndex].rel != 0)
+		{
+			uint32 cfileSize = shaderContext->analyzer.uniformRegisterAccessTracker.DetermineSize(shaderContext->shaderBaseHash, 256);
+			src->add("select(int4(0), supportBuffer.uniformRegister[min((uint)(");
+			_emitUniformAccessIndexCode(shaderContext, aluInstruction, operandIndex);
+			src->addFmt("), {}u)], (uint)(", cfileSize - 1);
+			_emitUniformAccessIndexCode(shaderContext, aluInstruction, operandIndex);
+			src->addFmt(") < {}u)", cfileSize);
+		}
+		else
+		{
+			src->add("supportBuffer.uniformRegister[");
+			_emitUniformAccessIndexCode(shaderContext, aluInstruction, operandIndex);
+			src->add("]");
+		}
 
 		_appendChannelAccess(src, aluInstruction->sourceOperand[operandIndex].chan);
 		_emitTypeConversionSuffixMSL(shaderContext, LATTE_DECOMPILER_DTYPE_SIGNED_INT, requiredType);
@@ -2251,6 +2267,10 @@ static void _emitTEXSampleTextureCode(LatteDecompilerShaderContext* shaderContex
 	bool isCompare = shaderContext->shader->textureUsesDepthCompare[texInstruction->textureFetch.textureIndex];
 	bool emulateCompare = (isCompare && !IsValidDepthTextureType(texDim));
 	bool isGather = (texOpcode == GPU7_TEX_INST_FETCH4);
+	// TPHD: the sampler's LOD bias when the host can't apply it (gfx/sampler_lod_bias.h); empty: none
+	std::string samplerLodBias;
+	if (shaderContext->analyzer.texUnitUsesLodBias.test(texInstruction->textureFetch.textureIndex) && !isCompare && !isGather)
+		samplerLodBias = fmt::format("supportBuffer.tex{}LodBias", texInstruction->textureFetch.textureIndex);
 
 	bool unnormalizationHandled = false;
 	bool useTexelCoordinates = false;
@@ -2488,6 +2508,8 @@ static void _emitTEXSampleTextureCode(LatteDecompilerShaderContext* shaderContex
          			{
 					src->add("bias(");
 					_emitTEXSampleCoordInputComponent(shaderContext, texInstruction, 3, LATTE_DECOMPILER_DTYPE_FLOAT);
+					if (!samplerLodBias.empty())
+						src->addFmt(" + {}", samplerLodBias);
 					src->add(")");
          			}
          			else
@@ -2495,13 +2517,27 @@ static void _emitTEXSampleTextureCode(LatteDecompilerShaderContext* shaderContex
          			    // TODO: is this correct?
                         src->add("level(");
         				_emitTEXSampleCoordInputComponent(shaderContext, texInstruction, 3, LATTE_DECOMPILER_DTYPE_FLOAT);
+					if (!samplerLodBias.empty())
+						src->addFmt(" + {}", samplerLodBias);
         				src->add(")");
          			}
           		}
           		else if (texOpcode == GPU7_TEX_INST_SAMPLE_LZ || texOpcode == GPU7_TEX_INST_SAMPLE_C_LZ)
           		{
-         			src->add(", level(0.0)");
+					if (!samplerLodBias.empty())
+						src->addFmt(", level({})", samplerLodBias);
+					else
+         				src->add(", level(0.0)");
           		}
+				else if (texOpcode == GPU7_TEX_INST_SAMPLE && !samplerLodBias.empty())
+				{
+					// TPHD: implicit level of detail plus the sampler's bias; vertex functions have no
+					// derivatives (level 0) and take no bias()
+					if (shaderContext->shaderType == LatteConst::ShaderType::Pixel)
+						src->addFmt(", bias({})", samplerLodBias);
+					else
+						src->addFmt(", level({})", samplerLodBias);
+				}
     		}
     	}
     	// gradient parameters
@@ -2510,7 +2546,11 @@ static void _emitTEXSampleTextureCode(LatteDecompilerShaderContext* shaderContex
     		if (texDim == Latte::E_DIM::DIM_2D ||
     			texDim == Latte::E_DIM::DIM_1D)
     		{
-    			src->add(", gradient2d(gradH.xy, gradV.xy)");
+				// TPHD: gradient2d takes no bias; scaling the gradients by 2^bias adds it to log2 of the footprint
+				if (!samplerLodBias.empty())
+					src->addFmt(", gradient2d(gradH.xy * exp2({0}), gradV.xy * exp2({0}))", samplerLodBias);
+				else
+    				src->add(", gradient2d(gradH.xy, gradV.xy)");
     		}
     		else
     		{
@@ -3227,8 +3267,14 @@ static void _emitExportCode(LatteDecompilerShaderContext* shaderContext, LatteDe
 				auto dataType = GetColorBufferDataType(pixelColorOutputIndex, *shaderContext->contextRegistersNew);
 				if (dataType != MetalDataType::NONE)
 				{
+    				// TPHD: float colour outputs without NaN / infinity (finiteColorOutputs); integer targets keep their bits
+    				const bool finite = shaderContext->options->finiteColorOutputs && dataType == MetalDataType::FLOAT;
     				src->addFmt("out.passPixelColor{} = as_type<{}>(", pixelColorOutputIndex, GetDataTypeStr(dataType));
+    				if (finite)
+    					src->add("tphd_finite(");
     				_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, i);
+    				if (finite)
+    					src->add(")");
     				src->add(");" _CRLF);
 				}
 
@@ -3729,6 +3775,10 @@ void LatteDecompiler_emitHelperFunctions(LatteDecompilerShaderContext* shaderCon
 		"return as_type<int>(clamp(as_type<float>(v), 0.0, 1.0));\r\n"
 	"}\r\n");
 
+	// TPHD: NaN -> 0 and infinity -> +-65000 in the pixel colour outputs (finiteColorOutputs; the shader is
+	// compiled with MTLMathModeSafe, so isnan/isinf are kept)
+	if (shaderContext->options->finiteColorOutputs && shaderContext->shaderType == LatteConst::ShaderType::Pixel)
+		fCStr_shaderSource->add("float4 tphd_finite(float4 v){ v = select(v, sign(v) * 65000.0, isinf(v)); return select(v, float4(0.0), isnan(v)); }" _CRLF);
 	// mul non-ieee way (0*NaN/INF => 0.0)
 	if (shaderContext->options->strictMul)
 	{
@@ -3814,7 +3864,7 @@ void LatteDecompiler_emitMSLShader(LatteDecompilerShaderContext* shaderContext, 
     bool usesGeometryShader = UseGeometryShader(*shaderContext->contextRegistersNew, shaderContext->options->usesGeometryShader);
     bool fetchVertexManually = (usesGeometryShader || (shaderContext->fetchShader && shaderContext->fetchShader->mtlFetchVertexManually));
 
-	StringBuf* src = new StringBuf(1024*1024*12); // reserve 12MB for generated source (we resize-to-fit at the end)
+	StringBuf* src = new StringBuf(1024*1024); // reserve 1MB for generated source, grows if needed (we resize-to-fit at the end)
 	shaderContext->shaderSource = src;
 
 	// debug info
@@ -4136,9 +4186,9 @@ void LatteDecompiler_emitMSLShader(LatteDecompilerShaderContext* shaderContext, 
 	}
 	for(sint32 i=0; i<LATTE_NUM_MAX_TEX_UNITS; i++)
 	{
-		if(!shaderContext->output->textureUnitMask[i])
-			continue;
-		if( shader->textureUnitDim[i] != Latte::E_DIM::DIM_CUBEMAP )
+		// TPHD: also for a unit whose index a SET_CUBEMAP_INDEX sets while the bound texture is no cube map
+		const bool sampledCube = shaderContext->output->textureUnitMask[i] && shader->textureUnitDim[i] == Latte::E_DIM::DIM_CUBEMAP;
+		if (!sampledCube && !shaderContext->analyzer.texUnitSetsCubeMapIndex.test(i))
 			continue;
 		src->addFmt("float cubeMapArrayIndex{} = 0.0;" _CRLF, i);
 	}
