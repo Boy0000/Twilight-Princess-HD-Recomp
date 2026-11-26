@@ -10,8 +10,8 @@ the game's prompts with the Xbox label of the button at that position, letters o
 | X | top | Y |
 | Y | left | X |
 
-Wind Waker HD's Button prompts (upstream `button_glyphs.cpp`) only recolour, and its hooks are Wind Waker's,
-so none of it carries over.
+Wind Waker HD's Button prompts (upstream `button_glyphs.cpp`) restyle at draw time through Wind Waker's hooks; only
+its art (`button_glyph_art.h`) carries over.
 
 ## Where TP HD's 2D textures come from
 
@@ -44,8 +44,8 @@ draws wherever it uses it. `TPHD_TEX_TRACE=1` logs each HD path built.
 
 ## What the Xbox style swaps (button_prompts.cpp)
 
-Controls -> Button prompts -> Xbox letters (saved as `buttonPrompts`; `TPHD_BUTTON_PROMPTS=original|xbox` for one
-start) hands each of these textures out under its partner's name. The style is fixed when the game loads its
+Controls -> Prompts -> Xbox (`button_prompts` in controls.json; `TPHD_BUTTON_PROMPTS=xbox` for one start) hands each of these textures out under the name of the letter of the controller button bound to it
+(`PromptStyle::buttons`); with the default bindings that is its partner below. The style is fixed when the game loads its
 first HD texture (the HUD's archive loads at boot), so a change applies at the next start.
 
 | Pair | Checked |
@@ -77,3 +77,43 @@ sections change (the text is walked escape by escape; UTF-16 BMGs, which TP HD d
 copy is written back as literal-only Yaz0 into the mod cache (`ModManager/Cache/xbox-prompts-3/`), once. A content
 mod that replaces a message archive wins. The style is fixed for the session, as for the textures: a change in the
 Controls tab applies at the next start.
+
+## PlayStation shapes
+
+Controls -> Prompts -> PlayStation (`TPHD_BUTTON_PROMPTS=playstation`; Coloured face buttons, `button_colours` in
+controls.json, or `TPHD_BUTTON_PROMPT_COLOURS=0|1`; Shoulder names) redraws the icons instead of swapping them: each Wii U
+face button's icons show the shape of the controller button bound to it (Cross bottom, Circle right, Square left,
+Triangle top: by position A is Circle, by label A is Cross), and the L/R/ZL/ZR plates read L1/R1/L2/R2.
+
+`mods/prompt_textures.cpp` rewrites the packs holding the icons, `res/LayoutRevo/main2DR.pack.gz` (HUD, menus,
+message Next and the message text icons `font_*`) and `ringresR.pack.gz` (item ring), into the mod cache
+(`ModManager/Cache/prompt-icons-1/<look>/`) once, and the content replacements serve them (a content mod's own
+pack wins). Each icon is untiled, redrawn by `prompt_art.cpp` and tiled again: the game's letter is found as the
+darkest part of the cap, painted out from the cap around it, and the shape (Wind Waker HD's `button_glyph_art.h`)
+or the shoulder name is drawn at its place, size and stroke weight, in the letter's ink or the shape's colour.
+Icons stored as intensity and alpha (R8G8) become RGBA8 when they gain colour, with their surface and texture
+registers worked out again. Message text needs no change: its A/B/X/Y escapes draw `font_00`..`font_03`, which are
+redrawn like the rest.
+
+| Texture | Where | Redrawn as |
+|---|---|---|
+| `tr_{a,b,x,y}_btn_*` | HUD buttons and action, menus' Confirm/Back, message Next | shape |
+| `font_00`..`03`, `font_40`..`42` | A/B/X/Y in message text (Collection item notes) | shape |
+| `tt_zelda_button_{a,b,x,y}_text` | letters on a separate cap (none seen in HD screens) | white shape |
+| `btn_a`, `btn_x`, `btn_y` (ringresR) | item ring | shape |
+| `tr_{l,r,zl,zr}_btn_*`, `font_04`..`06`, `font_37`, `font_59`, `btn_r`, `btn_ZL` | shoulder icons | L1/R1/L2/R2 |
+
+The look comes from Wind Waker HD's `input_map::prompt_style`, cut down by `button_prompts::drawable` to what TP HD
+draws (no GameCube or keyboard look, Xbox colours, coloured action text or LB/RB/LT/RT; the Prompts page does not
+offer them). main.cpp loads the controls before the mods start so the look is known when the packs are made; the
+pad family is not known yet then, so Automatic gives the game's look (by label: Xbox letters) unless a choice is
+saved. The settings overlay confirms and goes back with the controller inputs bound to the Wii U's A and B
+(`input_map::face_input`, `overlay_face_nav_test`).
+
+Checked (Linux, frame dumps): Choose a Quest Log's Confirm/Back, the HUD action button and diamond, message Next,
+the dungeon map's Zoom in/Back, Collection's Back/Equip and its item notes ("Swing with B or sheathe with A",
+"Defend against attacks with ZL"), PlayStation by position and by label, Xbox and Original, from controls.json.
+
+Not covered: the HUD diamond keeps the Wii U's places (by label, Cross is drawn on the right where the Wii U's A
+sits); the look is fixed for the session; `res/Layout` (Wii) packs are not rewritten; the item ring was not reached
+in a test.

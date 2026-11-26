@@ -1727,6 +1727,10 @@ void set_face_auto(Mapping& m, bool on) {
 }
 
 void load_startup() {
+    {
+        std::lock_guard<std::mutex> lk(g_legacy_mu);
+        if (g_loaded) return;  // main.cpp loads them early for the prompts; the host asks again
+    }
     std::string path = default_path(), err;
     Mapping m;
     struct stat st;

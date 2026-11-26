@@ -267,7 +267,7 @@ set_source_files_properties(runtime/src/gfx/vulkan/shader_translation.cpp
     runtime/src/gfx/vulkan/pod_commands.cpp
     runtime/src/gfx/vulkan/record_worker.cpp
     runtime/src/gfx/vulkan/handoff_trace.cpp PROPERTIES COMPILE_OPTIONS "")
-set_source_files_properties(runtime/src/button_glyph_font.cpp runtime/src/game_glyph.cpp PROPERTIES COMPILE_OPTIONS "-include;${CEMU_DIR}/cemu_shim.h")
+set_source_files_properties(runtime/src/button_glyph_font.cpp runtime/src/game_glyph.cpp runtime/src/mods/prompt_textures.cpp PROPERTIES COMPILE_OPTIONS "-include;${CEMU_DIR}/cemu_shim.h")
 if(ANDROID)
   # Android: SDLActivity loads the game as libmain.so and calls its SDL_main (android/)
   add_library(tphd SHARED ${RUNTIME_SOURCES} ${GX2_SOURCES} ${GFX_SOURCES} ${MOD_GFX_SOURCES} ${IMGUI_METAL})
@@ -407,10 +407,20 @@ endif()
 # External native package fixture and isolated lifecycle/integration tests.
 add_library(mod_fixture MODULE runtime/tools/mod_fixture.cpp)
 target_include_directories(mod_fixture PRIVATE runtime/include)
-add_executable(mod_package_test runtime/tools/mod_package_test.cpp runtime/src/mods/packages.cpp runtime/src/mods/mod_archive.cpp runtime/src/mods/content.cpp runtime/src/mods/cemu_pack.cpp runtime/src/mods/tunic.cpp runtime/src/mods/prompt_messages.cpp)
+add_executable(mod_package_test runtime/tools/mod_package_test.cpp runtime/src/mods/packages.cpp runtime/src/mods/mod_archive.cpp runtime/src/mods/content.cpp runtime/src/mods/cemu_pack.cpp runtime/src/mods/tunic.cpp runtime/src/mods/prompt_messages.cpp
+                                runtime/src/mods/prompt_textures.cpp runtime/src/prompt_art.cpp)
 target_include_directories(mod_package_test PRIVATE runtime/src runtime/include)
 target_compile_options(mod_package_test PRIVATE -UNDEBUG)
-target_link_libraries(mod_package_test PRIVATE ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(mod_package_test PRIVATE cemu_latte ZLIB::ZLIB Threads::Threads ${CMAKE_DL_LIBS})
+
+# redrawn button icons and message letters (prompt_art.h, mods/prompt_textures.h, mods/prompt_messages.h)
+add_executable(prompt_art_test runtime/tools/prompt_art_test.cpp runtime/src/prompt_art.cpp runtime/src/mods/prompt_textures.cpp
+                               runtime/src/mods/prompt_messages.cpp)
+set_source_files_properties(runtime/tools/prompt_art_test.cpp PROPERTIES COMPILE_OPTIONS "-include;${CEMU_DIR}/cemu_shim.h")
+target_include_directories(prompt_art_test PRIVATE runtime/src)
+target_compile_options(prompt_art_test PRIVATE -UNDEBUG)
+target_link_libraries(prompt_art_test PRIVATE cemu_latte ZLIB::ZLIB)
+add_test(NAME prompt_art COMMAND prompt_art_test)
 
 # Synthetic integration tests call the real guest filesystem HLE handlers.
 add_executable(mod_content_fs_test runtime/tools/mod_content_fs_test.cpp runtime/src/hle/fs.cpp runtime/src/mods/content.cpp runtime/src/mods/mod_archive.cpp)

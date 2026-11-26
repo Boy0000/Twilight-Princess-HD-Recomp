@@ -1,4 +1,5 @@
 #include "prompt_messages.h"
+#include "prompt_textures.h"
 #include "packages.h"
 #include "mod_archive.h"
 #include "content.h"
@@ -234,6 +235,8 @@ void initialize(){
             // Xbox button prompts: message text with the A and B icons exchanged (prompt_messages.h), unless a content
             // mod replaces a message archive itself
             if(prompt_messages::enabled())prompt_messages::message_archives(content::installed_game(),root/"Cache",files);
+            // PlayStation prompts: the button icons redrawn in their packs (prompt_textures.h), unless a content mod replaces a pack
+            if(prompt_textures::enabled())prompt_textures::packs(content::installed_game(),root/"Cache",files);
             content::activate(std::move(files),root/"Cache");
         } catch(const std::exception& e) {last_problem=e.what();}
         dirty=true;

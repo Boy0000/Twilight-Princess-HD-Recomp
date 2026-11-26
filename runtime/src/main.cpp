@@ -58,6 +58,7 @@ extern "C" unsigned g_mod_hook_count;  // mods/guest_mods.cpp: set by a game-cod
 #include "input.h"
 #include "mods/packages.h"
 #include "mods/prompt_messages.h"
+#include "mods/prompt_textures.h"
 #include "button_prompts.h"
 #include "runtime.h"
 #if defined(TPHD_SDL_HOST) && !defined(__ANDROID__)
@@ -639,8 +640,14 @@ int main(int argc, char** argv) {
 #endif
     mods::cemu::set_vulkan(render::requested()==render::Api::Vulkan);
     mods::content::set_game_root(config::game_dir);  // loose imported files find their game path
-    // Xbox prompt style: the message text's A and B icons too (mods/prompt_messages.h), set up with the mods
-    mods::prompt_messages::enable(button_prompts::active() == button_prompts::kXbox);
+    // the prompt look is fixed for the session: its message letters and redrawn icons are content replacements,
+    // made from the controls, which the host would otherwise load only when it opens its windows
+    input_map::load_startup();
+    {
+        const input_map::PromptStyle prompts = button_prompts::session();
+        mods::prompt_messages::enable(prompts.face == input_map::FaceStyle::kXbox, prompts.buttons);
+        mods::prompt_textures::enable(prompts);
+    }
     mods::packages::initialize();
     mem::init();
     auto valid_mod_memory = [](uint32_t address, size_t size) {

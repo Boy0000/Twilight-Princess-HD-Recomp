@@ -12,8 +12,13 @@
 namespace mods::prompt_messages {
 namespace {
 std::atomic<bool> g_on{false};
+std::array<int, 4> g_buttons = {1, 0, 3, 2};
+constexpr uint8_t kIcons[4] = {0x0A, 0x0B, 0x0F, 0x10};  // A, B, X, Y
 }  // namespace
-void enable(bool on) { g_on = on; }
+void enable(bool on, const std::array<int, 4>& buttons) {
+    g_buttons = buttons;
+    g_on = on && buttons != std::array<int, 4>{0, 1, 2, 3};
+}
 bool enabled() { return g_on; }
 
 namespace {
@@ -67,7 +72,7 @@ std::vector<uint8_t> yaz0_literals(const std::vector<uint8_t>& d) {
 }
 }  // namespace
 
-size_t swap_message_icons(std::vector<uint8_t>& d) {
+size_t swap_message_icons(std::vector<uint8_t>& d, const std::array<int, 4>& buttons) {
     size_t swapped = 0;
     for (size_t bmg = 0; (bmg = std::string_view((const char*)d.data(), d.size()).find("MESGbmg1", bmg)) != std::string_view::npos;
          bmg += 8) {
@@ -86,9 +91,11 @@ size_t swap_message_icons(std::vector<uint8_t>& d) {
                     const size_t n = d[i + 1];
                     if (n == 5 && i + 5 <= stop && d[i + 2] == 0 && d[i + 3] == 0) {
                         uint8_t& icon = d[i + 4];
-                        if (icon == 0x0A || icon == 0x0B) icon ^= 0x01, swapped++;  // A <-> B
-                        else if (icon == 0x0F) icon = 0x10, swapped++;               // X -> Y
-                        else if (icon == 0x10) icon = 0x0F, swapped++;               // Y -> X
+                        for (int face = 0; face < 4; face++)
+                            if (icon == kIcons[face]) {
+                                if (buttons[face] != face) icon = kIcons[buttons[face] & 3], swapped++;
+                                break;
+                            }
                     }
                     i += n >= 2 ? n : 1;
                 }
@@ -115,7 +122,11 @@ void message_archives(const std::filesystem::path& game, const std::filesystem::
             std::string key = "res/" + folder + "/" + name;  // replacement keys are lower case (content.h)
             for (char& ch : key) ch = (char)tolower((unsigned char)ch);
             if (files.count(key)) continue;  // a content mod's own message file wins
-            const fs::path out = cache / "xbox-prompts-3" / folder / name;  // -3: A/B and X/Y (earlier copies: A/B only)
+            // -3: A/B and X/Y (earlier copies: A/B only); bindings other than the default get their own copies
+            std::string set = "xbox-prompts-3";
+            if (g_buttons != std::array<int, 4>{1, 0, 3, 2})
+                for (int b : g_buttons) set += (char)('0' + b);
+            const fs::path out = cache / set / folder / name;
             if (!fs::exists(out, ec) || fs::last_write_time(out, ec) < fs::last_write_time(f.path(), ec)) {
                 std::vector<uint8_t> src, arc;
                 {
@@ -127,7 +138,7 @@ void message_archives(const std::filesystem::path& game, const std::filesystem::
                     fclose(in);
                 }
                 if (!yaz0_decode(src, arc)) arc = src;  // stored uncompressed
-                const size_t n = swap_message_icons(arc);
+                const size_t n = swap_message_icons(arc, g_buttons);
                 icons += n;
                 const std::vector<uint8_t> packed = yaz0_literals(arc);
                 fs::create_directories(out.parent_path(), ec);

@@ -2609,31 +2609,17 @@ void controls_controller_page(input_map::Mapping& m, bool pro) {
 #endif
 }
 
-// how the game draws its A/B/X/Y prompts (button_prompts.h); read when the game loads its HUD, so a change
-// applies at the next start
-void tp_prompts_page() {
-    heading("In-game button prompts");
-    const int prompts = button_prompts::saved();
-    if (radio("Original (Wii U)", prompts == button_prompts::kOriginal))
-        hostui::post([] { button_prompts::set_saved(button_prompts::kOriginal); });
-    flow::next(flow::check("Xbox letters"));
-    if (radio("Xbox letters", prompts == button_prompts::kXbox))
-        hostui::post([] { button_prompts::set_saved(button_prompts::kXbox); });
-    help("The buttons keep their places; Xbox letters labels each with the Xbox letter at that place: "
-         "A shows as B, B as A, X as Y and Y as X");
-    if (prompts != button_prompts::active()) note("Button prompts: takes effect at the next start.");
-}
-
+// Only what TP HD can draw is offered (button_prompts::drawable): no GameCube or keyboard look, Xbox colours, coloured action text or LB/RB/LT/RT
 void controls_prompts_page(input_map::Mapping& m) {
     auto disabled_after = controls_resolved_note;
     m = edit_current();
     heading("In-game button prompts");
     using P = input_map::Mapping::Prompts;
     using N = input_map::Mapping::ShoulderNames;
-    const input_map::PromptStyle look = input_map::prompt_style(m, input_map::pad_family());
+    const input_map::PromptStyle look = button_prompts::drawable(input_map::prompt_style(m, input_map::pad_family()));
     ImGui::TextUnformatted("Button prompts");
     ImGui::PushID("prompts"); // "automatic" is also a face-buttons choice
-    for (P p : {P::kAuto, P::kOriginal, P::kXbox, P::kPlayStation, P::kGameCube, P::kKeyboard}) {
+    for (P p : {P::kAuto, P::kOriginal, P::kXbox, P::kPlayStation}) {
         flow::next(flow::check(input_map::prompts_label(p)));
         if (radio(input_map::prompts_label(p), m.prompts == p)) {
             m.prompts = p;
@@ -2641,23 +2627,18 @@ void controls_prompts_page(input_map::Mapping& m) {
         }
     }
     ImGui::PopID();
-    help("Keyboard / mouse shows the first bound keyboard or mouse input; M1-M5 are mouse buttons, Wh+/Wh- are wheel "
-         "directions, None means unbound. Xbox and PlayStation show the button bound to each Wii U action. GameCube "
-         "uses the classic coloured face buttons. By position on Xbox, "
-         "roll shows B and sword shows A. Automatic follows the connected pad; Nintendo "
-         "keeps the game's look. By label keeps its existing automatic Xbox fallback. "
-         "Original keeps the game's look. Custom bindings need four distinct face buttons; "
-         "otherwise the original icons are used.");
+    help("Xbox shows the letter and PlayStation the shape of the controller button bound to each Wii U button: by "
+         "position, A (roll, talk) shows B or Circle and B (sword) shows A or Cross. Automatic follows the pad "
+         "known when the game starts; a Nintendo or unknown pad keeps the game's look, and by label keeps Xbox "
+         "letters. Custom bindings need four distinct face buttons; otherwise the original icons are used.");
     if (m.prompts == P::kAuto) disabled_after(std::string("Using ") +
                    (look.face == input_map::FaceStyle::kPlayStation ? "PlayStation"
                     : look.face == input_map::FaceStyle::kXbox      ? "Xbox"
-                    : look.face == input_map::FaceStyle::kKeyboard  ? "Keyboard / mouse"
-                    : look.face == input_map::FaceStyle::kGameCube  ? "GameCube"
                                                                     : "original"));
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Shoulder names");
     ImGui::PushID("shoulders");
-    for (N n : {N::kAuto, N::kNintendo, N::kNumbered, N::kXbox}) {
+    for (N n : {N::kAuto, N::kNintendo, N::kNumbered}) {
         flow::next(flow::check(input_map::shoulder_names_label(n)));
         if (radio(input_map::shoulder_names_label(n), m.shoulder_names == n)) {
             m.shoulder_names = n;
@@ -2665,18 +2646,11 @@ void controls_prompts_page(input_map::Mapping& m) {
         }
     }
     ImGui::PopID();
-    help("How prompts name the shoulder buttons and triggers. Automatic follows the button "
-         "prompts: LB / RB / LT / RT with the Xbox look, L1 / R1 / L2 / R2 with the PlayStation "
-         "shapes, L / R / Z with GameCube prompts, and the game's L / R / ZL / ZR otherwise. A fixed choice applies "
-         "with any face "
-         "buttons setting.");
+    help("How prompts name the shoulder buttons and triggers. Automatic gives L1 / R1 / L2 / R2 with the "
+         "PlayStation shapes and the game's L / R / ZL / ZR otherwise.");
     if (m.shoulder_names == N::kAuto) disabled_after(std::string("Using ") +
-                   (look.shoulders == input_map::ShoulderStyle::kXbox       ? "LB / RB / LT / RT"
-                    : look.shoulders == input_map::ShoulderStyle::kNumbered ? "L1 / R1 / L2 / R2"
-                    : look.shoulders == input_map::ShoulderStyle::kGameCube ? "L / R / Z"
-                                                                            : "L / R / ZL / ZR"));
-    // dimmed where the resolved look ignores them (#584); the saved choice stays as it is
-    const bool colours_apply = input_map::face_colours_apply(look), text_apply = input_map::text_colours_apply(look);
+                   (look.shoulders == input_map::ShoulderStyle::kNumbered ? "L1 / R1 / L2 / R2" : "L / R / ZL / ZR"));
+    const bool colours_apply = look.face == input_map::FaceStyle::kPlayStation;
     bool colours = m.prompt_colours;
     ImGui::BeginDisabled(!colours_apply);
     if (ImGui::Checkbox("Coloured face buttons", &colours)) {
@@ -2684,21 +2658,9 @@ void controls_prompts_page(input_map::Mapping& m) {
         edit_set(m);
     }
     ImGui::EndDisabled();
-    help("Green A, red B, blue X and yellow Y in the Xbox look; blue cross, red circle, pink "
-         "square and green triangle with the PlayStation shapes. Off: the game's white buttons, "
-         "still placed where the bound buttons sit on the pad.");
-    if (!colours_apply) disabled_after(input_map::face_colours_note());
-    flow::next(flow::check("Coloured face button text"));
-    bool text_colours = m.prompt_text_colours;
-    ImGui::BeginDisabled(!text_apply);
-    if (ImGui::Checkbox("Coloured face button text", &text_colours)) {
-        m.prompt_text_colours = text_colours;
-        edit_set(m);
-    }
-    ImGui::EndDisabled();
-    help("Action text follows the mapped button's prompt colour, independently of icon colours. "
-         "Off: the game's own text colours (white).");
-    if (!text_apply) disabled_after(input_map::text_colours_note());
+    help("Blue cross, red circle, pink square and green triangle. Off: the shapes in the game's ink.");
+    if (!colours_apply) disabled_after("PlayStation look only");
+    if (!(button_prompts::saved() == button_prompts::session())) note("Button prompts: takes effect at the next start.");
 }
 
 
@@ -2741,7 +2703,7 @@ void tab_controls() {
             }
             U.controls_page = 2;
             ImGui::BeginChild("PromptsPage", ImVec2(0, 0), ImGuiChildFlags_NavFlattened);
-            tp_prompts_page();
+            controls_prompts_page(m);
             ImGui::EndChild();
             ImGui::EndTabItem();
         }

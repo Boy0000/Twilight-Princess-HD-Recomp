@@ -251,10 +251,12 @@ Everything can be remapped in the settings overlay's Controls tab or in **Input 
 saved to `~/Library/Application Support/TPHD/controls.json`. Game controllers are read too, with
 buttons mapped by position (the bottom face button is the Wii U's B). Keyboard and controllers act
 as the Wii U GamePad or as a Pro Controller, whichever you choose in the game's start-up prompt (the Pro
-Controller plays on the TV only); until the prompt, they act as the Pro Controller. **Button prompts** in the
-Controls tab can draw the game's A/B/X/Y prompts with the Xbox letter of the button at each place (the
-Wii U's A shows as B, and so on) from the next start; `TPHD_BUTTON_PROMPTS=original|xbox` for one start
-([notes](docs/button-prompts.md)).
+Controller plays on the TV only); until the prompt, they act as the Pro Controller. **Controls > Prompts** can
+draw the game's A/B/X/Y prompts with the Xbox letter or the PlayStation shape of the controller button bound to
+each (by position the Wii U's A shows as B or Circle, by label as A or Cross; PlayStation also names the shoulders
+L1/R1/L2/R2, its shapes in colour or plain) from the next start. Automatic follows the pad known at start (none
+known: the game's own look). `TPHD_BUTTON_PROMPTS=auto|original|xbox|playstation` and
+`TPHD_BUTTON_PROMPT_COLOURS=0|1` override the saved choice for one start ([notes](docs/button-prompts.md)).
 
 App shortcuts in the game window:
 
